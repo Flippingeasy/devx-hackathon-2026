@@ -1,0 +1,87 @@
+# Builds every component and runs every test, including the end-to-end run on
+# a local Yaci devnet. CARDANO_INIT_REQUIRE_DEVNET=1 turns the devnet test's
+# graceful skip into a failure, so a green run means the devnet came up and a
+# campaign's whole life ran on it. The tool setup follows cardano-init's own
+# devnet workflow.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: build, test, devnet end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install just
+        uses: extractions/setup-just@v4
+
+      # @contracts-library/meshjs needs Node 22 or later.
+      - name: Install Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      # yaci-cli and yaci-store are JVM services.
+      - name: Install JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install Aiken
+        uses: aiken-lang/setup-aiken@v1
+        with:
+          # Keep in step with on-chain/aiken.toml.
+          version: v1.1.24
+
+      - name: Install yaci-devkit
+        id: yaci
+        run: |
+          npm install -g @bloxbean/yaci-devkit
+          devkit_version=$(npm list -g @bloxbean/yaci-devkit --json | node -pe 'JSON.parse(require("fs").readFileSync(0, "utf8")).dependencies["@bloxbean/yaci-devkit"].version')
+          echo "version=$devkit_version" >> "$GITHUB_OUTPUT"
+
+      # Downloads only: a new DevKit release needs its matching binaries.
+      - name: Cache yaci-cli downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.yaci-cli/cardano-node
+            ~/.yaci-cli/components
+          key: yaci-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.yaci.outputs.version }}
+
+      - name: Build
+        run: just build
+
+      # The committed blueprint is what the off-chain code and the frontend
+      # bundle, and what is deployed. It must be the one the sources compile to.
+      - name: Check the committed blueprint is current
+        run: git diff --exit-code -- blueprint/plutus.json
+
+      - name: Test
+        env:
+          CARDANO_INIT_REQUIRE_DEVNET: "1"
+        run: just test
+
+      - name: Keep the devnet log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: devnet-log
+          include-hidden-files: true
+          path: devnet/.yaci-devnet.log
+          if-no-files-found: ignore
+          retention-days: 14
