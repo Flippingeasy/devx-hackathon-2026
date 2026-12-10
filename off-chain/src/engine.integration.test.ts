@@ -1,0 +1,258 @@
+import { existsSync } from "node:fs";
+
+import { config as loadDotenv } from "dotenv";
+import { type BuiltTx, MeshWallet, TxBuilder, YaciProvider } from "@meshsdk/core";
+import { claimParts, vestingDatumToData } from "@contracts-library/meshjs";
+import { describe, expect, it } from "vitest";
+
+import { readShard } from "./engine/builders.js";
+import {
+  addressFromBech32,
+  addressToBech32,
+  claimVestingDatum,
+  claimVestingDatumToData,
+  type Credential,
+  fromCbor,
+  paymentCredentialOf,
+  toCbor,
+} from "./engine/data.js";
+import { CampaignEngine } from "./engine/engine.js";
+import { buildEpoch, claimItem } from "./engine/rewards.js";
+import { hasBundledBlueprint } from "./engine/script.js";
+import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
+import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
+
+// End-to-end integration test against a real local devnet (Yaci DevKit):
+// launch Settings, publish the engine as a reference script, create a
+// campaign, post an epoch of two shards with a short window, veto one shard,
+// claim a batch from the other, withdraw part of a vesting reward through the
+// library's vesting contract, fail to claim a leaf twice, and reclaim what is
+// left after the deadline. It is gated so it runs ONLY when a devnet is
+// available and the on-chain blueprint has been built:
+//
+//   • INDEXER_URL — written to ../.env by `just -f devnet/Justfile dev`, or
+//     exported by the devnet component's ephemeral `just test`.
+//   • a bundled blueprint — produced by the on-chain `just build`.
+//
+// Otherwise it skips, so `just test` stays green with no devnet. This file ends
+// in `.test.ts`, so it is excluded from the library build (tsconfig) and never
+// reaches the importable package. It takes about four minutes: it waits for
+// the challenge window and then for the claim deadline.
+
+for (const path of ["../.env", ".env.local", ".env"]) {
+  if (existsSync(path)) loadDotenv({ path, override: false });
+}
+
+const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
+const adminUrl = (process.env.YACI_ADMIN_URL ?? "http://localhost:10000").trim();
+const canRun = indexerUrl !== "" && hasBundledBlueprint();
+
+// When set (by the end-to-end CI smoke test), a skip is a failure — but only
+// once a devnet is actually live (INDEXER_URL set).
+const requireDevnet = (process.env.CARDANO_INIT_REQUIRE_DEVNET ?? "").trim() !== "";
+
+if (requireDevnet && indexerUrl !== "" && !hasBundledBlueprint()) {
+  describe("Campaign engine on a Yaci devnet", () => {
+    it("must run under CARDANO_INIT_REQUIRE_DEVNET (devnet is live)", () => {
+      throw new Error("Devnet is live but no bundled blueprint — build the on-chain component first.");
+    });
+  });
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Sign a built transaction with its payer and submit it. Returns the tx hash. */
+async function signAndSubmit(built: BuiltTx): Promise<string> {
+  await built.sign();
+  await built.submit();
+  return built.txHash;
+}
+
+/** Poll `fn` until `ok(result)` or we run out of tries. */
+async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 60, ms = 1000): Promise<T> {
+  let last!: T;
+  for (let i = 0; i < tries; i++) {
+    last = await fn();
+    if (ok(last)) return last;
+    await wait(ms);
+  }
+  throw new Error("timed out waiting for the devnet to reach the expected state");
+}
+
+/** A made-up key credential: beneficiaries only receive, they never sign here. */
+const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.repeat(28) });
+
+(canRun ? describe : describe.skip)("Campaign engine on a Yaci devnet", () => {
+  it("creates, posts, vetoes, claims once per leaf, withdraws vested funds, and reclaims after the deadline", async () => {
+    const provider = new YaciProvider(indexerUrl, adminUrl);
+
+    // A fresh throwaway wallet funded from the faucet: it is the funder, the
+    // operator, the guardian and the relayer. (Yaci's topup amount is in ADA.)
+    const brewed = MeshWallet.brew();
+    const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
+    const wallet = new MeshWallet({
+      networkId: 0,
+      fetcher: provider,
+      submitter: provider,
+      key: { type: "mnemonic", words },
+    });
+    await wallet.init();
+    const address = await wallet.getChangeAddress();
+    await provider.addressTopup(address, "10"); // collateral
+    await provider.addressTopup(address, "10000");
+    await provider.addressTopup(address, "10000");
+    await poll(() => provider.fetchAddressUTxOs(address), (utxos) => utxos.length >= 3);
+
+    const network = await resolveNetwork(
+      { network: "preview", networkId: 0, provider: { kind: "yaci", url: indexerUrl, adminUrl }, mnemonic: words },
+      provider,
+    );
+
+    // Settings: a 1% deposit fee to this wallet, this wallet's key as guardian,
+    // and a one-second minimum window so the test can use a short one.
+    const params = {
+      paused: false,
+      feeBps: 100,
+      feeAddress: addressFromBech32(address),
+      guardian: paymentCredentialOf(address),
+      minWindow: 1_000,
+    };
+    const launch = await launchSettings({ provider, wallet, network, params, applyDelay: 0 });
+    await waitForTx(provider, await signAndSubmit(launch.built), address);
+    const settings = new ProtocolSettings({ provider, wallet, network, deployment: launch.deployment });
+    expect(await settings.read()).toEqual({ params, pending: null });
+
+    // Publish the engine script once; every later transaction reads it.
+    const plain = new CampaignEngine({ provider, network, wallet, settings: settings.ref });
+    const deployed = await plain.deployReferenceScript();
+    await waitForTx(provider, await signAndSubmit(deployed.built), address);
+    const engine = new CampaignEngine({
+      provider,
+      network,
+      wallet,
+      settings: settings.ref,
+      referenceScript: deployed.outRef,
+    });
+
+    // Create: 100 ADA of budget, a 20 s window, rewards that vest over ten
+    // minutes, and a deadline three minutes out.
+    const window = 20_000;
+    const start = await chainTime(provider);
+    const claimDeadline = start + 180_000;
+    const created = await engine.createCampaign({
+      owner: address,
+      operator: paymentCredentialOf(address),
+      reward: { policyId: "", assetName: "" },
+      budget: 100_000_000n,
+      window,
+      vestDuration: 600_000,
+      recoveryGrace: 60_000,
+      claimDeadline,
+      ttlMs: 30_000,
+    });
+    await waitForTx(provider, await signAndSubmit(created.built), address);
+    const id = created.campaignId;
+    const fee = created.built.outputs.find((o) => o.label === "fee");
+    expect(fee?.value.lovelace).toBeGreaterThanOrEqual(1_000_000n);
+    expect((await engine.requireCampaign(id)).datum).toMatchObject({ budget: 100_000_000n, nextEpoch: 0 });
+
+    // Post epoch 0: five rewards over two shards (3 + 2 leaves). The first
+    // reward is this wallet's own, so it can withdraw from vesting below.
+    const me = paymentCredentialOf(address);
+    const epoch = buildEpoch({
+      campaign: id,
+      epoch: 0,
+      maxLeaves: 3,
+      allocations: [me, ...["b2", "c3", "d4", "e5"].map(beneficiary)].map((to, i) => ({
+        beneficiary: to,
+        amount: BigInt((i + 2) * 1_000_000),
+      })),
+    });
+    const posted = await engine.postEpoch(id, epoch, { ttlMs: 30_000 });
+    const postTx = await signAndSubmit(posted.built);
+    await waitForTx(provider, postTx, address);
+    await waitForTx(provider, postTx, engine.engine.address);
+    expect(posted.claimableAt).toBe(posted.built.validity!.until! + window);
+    const [shard0, shard1] = await engine.shards(id, 0);
+    expect(shard0!.datum).toMatchObject({ shard: 0, root: epoch.shards[0]!.root, claimableAt: posted.claimableAt });
+    expect((await engine.requireCampaign(id)).datum).toMatchObject({
+      budget: 100_000_000n - epoch.total,
+      nextEpoch: 1,
+    });
+
+    // Veto shard 1 inside its window: its token burns and its funds go home.
+    expect(await chainTime(provider)).toBeLessThan(shard1!.datum.claimableAt);
+    const vetoed = await engine.veto(shard1!);
+    await waitForTx(provider, await signAndSubmit(vetoed), address);
+    expect((await engine.shards(id, 0)).map((s) => s.datum.shard)).toEqual([0]);
+
+    // Once claims open, claim a batch of two leaves of shard 0.
+    await waitUntil(provider, posted.claimableAt);
+    const [open] = await engine.claimable(epoch);
+    expect(open!.items.map((i) => i.index)).toEqual([0, 1, 2]);
+    const batch = open!.items.slice(0, 2);
+    const claimed = await engine.claim([{ shard: open!.shard, items: batch }]);
+    const claimTx = await signAndSubmit(claimed);
+    await waitForTx(provider, claimTx, address);
+    await waitForTx(provider, claimTx, engine.engine.address);
+    // One vesting output per leaf, in claim order, each with the exact datum.
+    const vestingAddress = addressToBech32(
+      { payment: { kind: "script", hash: engine.engine.params.vestingHash }, stake: null },
+      0,
+    );
+    const vesting = (await provider.fetchUTxOs(claimTx))
+      .filter((u) => u.output.address === vestingAddress)
+      .sort((a, b) => a.input.outputIndex - b.input.outputIndex);
+    expect(vesting.map((u) => fromCbor(u.output.plutusData!))).toEqual(
+      batch.map((item) => fromCbor(toCbor(claimVestingDatumToData(open!.shard.datum, item)))),
+    );
+    const [after] = await engine.shards(id, 0);
+    expect(after!.datum.remaining).toBe(epoch.shards[0]!.total - batch[0]!.amount - batch[1]!.amount);
+
+    // The first reward is this wallet's. Early in the schedule it withdraws
+    // what has vested so far with the library's own claim; the rest stays
+    // locked under the same datum.
+    const lock = claimVestingDatum(open!.shard.datum, batch[0]!);
+    const builder = new TxBuilder({ network, provider });
+    const validFrom = builder.timeAt(builder.slotAt(await chainTime(provider)));
+    expect(validFrom).toBeGreaterThan(lock.startTime);
+    expect(validFrom).toBeLessThan(lock.endTime);
+    const withdrawn = await builder.build(
+      claimParts({ vestingUtxo: vesting[0]!, datum: lock, validFrom }),
+      { payer: wallet },
+    );
+    const withdrawTx = await signAndSubmit(withdrawn);
+    await waitForTx(provider, withdrawTx, address);
+    const stillVesting = (await provider.fetchUTxOs(withdrawTx)).filter(
+      (u) => u.output.address === vestingAddress,
+    );
+    expect(stillVesting.map((u) => fromCbor(u.output.plutusData!))).toEqual([
+      fromCbor(toCbor(vestingDatumToData(lock))),
+    ]);
+    const locked = BigInt(stillVesting[0]!.output.amount.find((a) => a.unit === "lovelace")!.quantity);
+    expect(locked).toBeLessThan(batch[0]!.amount);
+    expect(locked).toBeGreaterThan(0n);
+
+    // The same leaf twice: refused off chain, and by the validator when forced.
+    await expect(engine.claim([{ shard: after!, items: [batch[0]!] }])).rejects.toThrow(/already claimed/);
+    const forged = readShard(after!.utxo, engine.engine);
+    forged.datum = { ...forged.datum, claimed: "00", remaining: epoch.shards[0]!.total };
+    await expect(engine.claim([{ shard: forged, items: [batch[0]!] }])).rejects.toMatchObject({
+      code: "EVALUATION_FAILED",
+    });
+
+    // After the deadline anyone may return what is left to the funder.
+    await expect(engine.reclaim(after!)).rejects.toThrow(/deadline/);
+    await waitUntil(provider, claimDeadline);
+    const reclaimed = await engine.reclaim(after!);
+    const reclaimTx = await signAndSubmit(reclaimed);
+    await waitForTx(provider, reclaimTx, address);
+    expect(await engine.shards(id, 0)).toEqual([]);
+    const refund = reclaimed.outputs.find((o) => o.label === "refund")!;
+    expect(refund.address).toBe(address);
+    expect(refund.value.lovelace).toBeGreaterThanOrEqual(after!.datum.remaining);
+    expect((await provider.fetchUTxOs(reclaimTx)).some((u) => u.input.outputIndex === refund.outputIndex)).toBe(
+      true,
+    );
+  }, 600_000);
+});

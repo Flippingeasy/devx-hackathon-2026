@@ -1,15 +1,22 @@
-# Off-chain component (MeshJS + contracts-library, beta) — GiftCard gated by
-# the Settings protocol's pause flag
+# Off-chain component (MeshJS + contracts-library, beta) — the incentive
+# campaign engine: transaction builders for every action, the Merkle sum tree,
+# pro-rata reward allocation, and a CLI. See ../spec/campaign-engine.md.
 # Part of devx-hackathon-2026
 #
 # @meshsdk/core is pinned exactly in package.json, within the Mesh 2 peer
 # range of @contracts-library/meshjs, whose Settings parts src/settings.ts
 # builds with a Mesh TxBuilder. Since 1.9.2, MeshWallet caches the wallet's
 # UTxOs for 10 s; a submit clears that cache as long as the wallet and the
-# contracts share one provider object (see src/node.ts). Otherwise a
+# engine share one provider object (see src/node.ts). Otherwise a
 # transaction built right after another one spends UTxOs that one already
 # spent ("Unknown transaction input"). Re-run the devnet integration test
 # before bumping either package.
+#
+# Every command reads the chain through the provider ../.env and .env.local
+# select (a local devnet, Blockfrost, Demeter or Koios; see .env.example) and
+# signs with MNEMONIC. DUR is ms or a number with ms|s|m|h|d (90s, 1h, 30d);
+# CRED is an address, key:HASH or script:HASH. Run `npx tsx src/cli.ts help`
+# for the full usage.
 
 # Install dependencies only when needed — node_modules is missing, or
 # package.json changed since the last install. Keeps repeat runs fast and quiet
@@ -26,35 +33,84 @@ build: _install
 test: _install
     @npm run --silent test
 
-# Status: the loaded blueprint, env readiness and the current Settings value.
+# Status: the loaded blueprint, the connection, Settings and open campaigns.
 dev: _install
     npm run start
 
-# Launch the Settings instance (pause_protocol = false), owned by your wallet's
-# key, and save it to settings.json. Gift cards are bound to it. <delay> is the
-# minimum ms between proposing a change and applying it.
-settings-init delay="0": _install
-    npx tsx src/cli.ts settings-init {{delay}}
+# Launch the Settings instance holding the engine's parameters, owned by your
+# wallet's key, and save it to settings.json; the engine is bound to it.
+# Options: --fee-bps N --fee-address ADDR --guardian CRED --min-window DUR
+# --apply-delay DUR (between proposing a change and applying it) --force.
+settings-init *args: _install
+    npx tsx src/cli.ts settings-init {{args}}
 
-# Pause the protocol: propose pause_protocol = true, then apply it.
+# Change the parameters: propose, wait out the apply delay, apply. Options as
+# for settings-init, plus --paused true|false.
+settings-set *args: _install
+    npx tsx src/cli.ts settings-set {{args}}
+
+# Pause the protocol: no new campaigns, top-ups or epochs. Claims, vetoes,
+# reclaims and closing carry on.
 pause: _install
     npx tsx src/cli.ts pause
 
-# Unpause the protocol: propose pause_protocol = false, then apply it.
 unpause: _install
     npx tsx src/cli.ts unpause
 
-# Create a gift card: mint a token and lock <lovelace> at the script address.
-# Submits to the local devnet if one is running (INDEXER_URL in ../.env), else
-# to Demeter (needs DEMETER_API_KEY). Needs MNEMONIC either way — see
-# .env.example.
-create token lovelace: _install
-    npx tsx src/cli.ts create {{token}} {{lovelace}}
+# Publish the engine script as a reference script (saved to engine.json), so
+# transactions stop carrying its bytes. Option: --address ADDR to keep it
+# somewhere other than the engine's own (unspendable) address.
+deploy-ref *args: _install
+    npx tsx src/cli.ts deploy-ref {{args}}
 
-# Redeem the gift card produced by the create transaction <txhash>. Fails while
-# the protocol is paused.
-redeem txhash: _install
-    npx tsx src/cli.ts redeem {{txhash}}
+# Create a campaign funded by your wallet. Options: --budget N (required)
+# --reward lovelace|POLICY.NAME --window DUR --vest DUR --grace DUR
+# --deadline WHEN (POSIX ms, ISO date or +DUR) --operator CRED --owner ADDR.
+campaign-create *args: _install
+    npx tsx src/cli.ts campaign-create {{args}}
+
+# Add <amount> to a campaign's budget (pays the deposit fee on it).
+top-up campaign amount: _install
+    npx tsx src/cli.ts top-up {{campaign}} {{amount}}
+
+# Split an epoch budget pro-rata to balance × time from a snapshots file and
+# write the allocations. Options: --budget N --out FILE.
+allocate snapshots *args: _install
+    npx tsx src/cli.ts allocate {{snapshots}} {{args}}
+
+# Build the epoch's Merkle sum trees from an allocations file, write the epoch
+# file to epochs/<campaign>/, and post its roots. Options: --ttl DUR
+# --max-leaves N.
+epoch-post campaign allocations *args: _install
+    npx tsx src/cli.ts epoch-post {{campaign}} {{allocations}} {{args}}
+
+# Claim every unclaimed leaf of an epoch file into vesting, in batches.
+# Options: --for ADDR|CRED (only that beneficiary's) --batch N (default 16).
+claim epoch *args: _install
+    npx tsx src/cli.ts claim {{epoch}} {{args}}
+
+# Veto the pending shards of an epoch. Options: --shard I --as owner|guardian.
+veto campaign epoch *args: _install
+    npx tsx src/cli.ts veto {{campaign}} {{epoch}} {{args}}
+
+# Return the funds of every shard past its claim deadline to the funder.
+# Option: --epoch N.
+reclaim campaign *args: _install
+    npx tsx src/cli.ts reclaim {{campaign}} {{args}}
+
+# Close a campaign and withdraw its unallocated budget. Option: --to ADDR.
+close campaign *args: _install
+    npx tsx src/cli.ts close {{campaign}} {{args}}
+
+# The watcher: recompute every root of an epoch file and compare it with the
+# chain; exits non-zero on a mismatch. Options: --veto --as owner|guardian.
+verify-epoch epoch *args: _install
+    npx tsx src/cli.ts verify-epoch {{epoch}} {{args}}
+
+# Per campaign: unallocated budget, allocated, claimed, remaining, and spend
+# per qualifying balance-day.
+report *args: _install
+    npx tsx src/cli.ts report {{args}}
 
 clean:
     @rm -rf node_modules dist
