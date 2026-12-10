@@ -1,18 +1,20 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
-import type { BuiltTx } from "@meshsdk/core";
+import { type BuiltTx, TxBuilder } from "@meshsdk/core";
 
 import {
   parseAmount,
+  parseAsset,
   parseCredential,
   parseDuration,
-  parseFixed,
   parseIndex,
+  parseRecipient,
   parseReward,
   parseWhen,
 } from "./cli-args.js";
+import { buildDemoToken } from "./demo-token.js";
 import type { ShardUtxo } from "./engine/builders.js";
 import {
   addressFromBech32,
@@ -29,7 +31,6 @@ import {
   allocationsFromJson,
   allocationsToJson,
   buildEpoch,
-  decimal,
   type Epoch,
   epochFromJson,
   epochToJson,
@@ -38,16 +39,26 @@ import {
 } from "./engine/rewards.js";
 import { hasBundledBlueprint } from "./engine/script.js";
 import {
+  appendSnapshot,
+  assetText,
+  fetchHoldersFrom,
+  snapshotFileToJson,
+  splitRewardable,
+} from "./engine/snapshots.js";
+import {
   type ChainProvider,
   createEngineFromEnv,
+  createProvider,
   createWalletFromEnv,
   DEPLOYMENT_FILE,
   describeProvider,
   type EngineEnv,
   ENGINE_FILE,
+  holderSources,
   loadDeployment,
   loadEngineDeployment,
   loadEnv,
+  networkName,
   resolveNetwork,
   saveDeployment,
   saveEngineDeployment,
@@ -55,7 +66,8 @@ import {
   waitForTx,
   waitUntil,
 } from "./node.js";
-import { launchSettings } from "./settings.js";
+import { formatCampaignSummary, summarizeCampaign } from "./report.js";
+import { chainTime, launchSettings } from "./settings.js";
 
 // Runnable entry point for `just dev` / `npm start` and every engine command.
 // It submits real transactions when the blueprint is bundled and the required
@@ -88,9 +100,23 @@ Engine:
   verify-epoch <epoch-file> [--veto] [--as owner|guardian]
   report [campaign]
 
+Snapshots and the demo token:
+  snapshot --asset POLICY.NAME [--out FILE] [--exclude CRED]... [--allow-empty]
+                                           append the asset's holders now to a snapshots
+                                           file (default snapshots.json), for allocate
+  demo-token --name NAME --to ADDR=QTY [--to ADDR=QTY]...
+                                           mint a token only this wallet can mint, and pay it out
+
+  The period of a snapshots file runs from its first snapshot to its latest: each
+  snapshot's balances count until the next one, and the latest closes the period.
+  Take one when the epoch starts, on a schedule while it runs, and one when it
+  ends; then start a new file (--out) for the next epoch. --exclude adds a
+  credential (a pool script, say) that allocate skips; it is kept in the file.
+
   DUR is ms, or a number with ms|s|m|h|d (e.g. 90s, 1h, 30d).
   WHEN is POSIX ms, an ISO date, or +DUR from now.
-  CRED is an address (its payment credential), key:HASH, script:HASH, or a key hash.`;
+  CRED is an address (its payment credential), key:HASH, script:HASH, or a key hash.
+  POLICY.NAME is a policy id and an asset name, both in hex.`;
 
 /** Where epoch files are written and read. */
 const EPOCHS_DIR = "epochs";
@@ -102,11 +128,16 @@ const credentialText = (c: Credential) => `${c.kind}:${c.hash}`;
 // Wiring
 // ---------------------------------------------------------------------------
 
-function requireEnv(): EngineEnv {
-  if (!hasBundledBlueprint()) {
+/**
+ * The configuration, or an error naming what is missing. Engine commands need
+ * the bundled blueprint and a wallet; a command that does not use the engine
+ * passes `blueprint: false`, and one that only reads the chain `wallet: false`.
+ */
+function requireEnv(options: { wallet?: boolean; blueprint?: boolean } = {}): EngineEnv {
+  if (options.blueprint !== false && !hasBundledBlueprint()) {
     throw new Error("No blueprint bundled. Build on-chain first: just -f ../on-chain/Justfile build");
   }
-  const env = loadEnv();
+  const env = loadEnv(undefined, { wallet: options.wallet !== false });
   if (!env.ok) {
     throw new Error(`Missing required configuration: ${env.missing.join(", ")}. See .env.example.`);
   }
@@ -586,51 +617,107 @@ async function report(args: string[]): Promise<void> {
   const ids = only !== undefined ? [only] : [...new Set([...open.map((c) => c.datum.id), ...local])];
   if (ids.length === 0) console.log("No campaigns yet.");
 
+  // Tracked amounts only (datums and epoch files): an ada-reward output also
+  // holds its min-ada as a deposit, which is no part of any budget.
   for (const id of ids) {
     const campaign = open.find((c) => c.datum.id === id) ?? (await engine.campaign(id));
-    const live = await engine.shards(id);
-    const epochs = localEpochs(id);
-    const unit = campaign
-      ? campaign.datum.rewardPolicy === "" ? "lovelace" : `${campaign.datum.rewardPolicy}.${campaign.datum.rewardName}`
-      : "units";
-    console.log(`Campaign ${id}${campaign ? "" : " (closed)"}`);
-    console.log(`  reward:          ${unit}`);
-    if (campaign) {
-      console.log(`  unallocated:     ${campaign.datum.budget}`);
-      console.log(`  next epoch:      ${campaign.datum.nextEpoch}`);
-      console.log(`  claim deadline:  ${iso(campaign.datum.claimDeadline)}`);
-    }
-
-    let allocated = 0n;
-    let claimed = 0n;
-    let remaining = 0n;
-    let balanceDays = 0n; // thousandths
-    const epochNumbers = [...new Set([...epochs.map((e) => e.epoch), ...live.map((s) => s.datum.epoch)])].sort((a, b) => a - b);
-    for (const n of epochNumbers) {
-      const file = epochs.find((e) => e.epoch === n);
-      const shards = live.filter((s) => s.datum.epoch === n);
-      const posted = file?.total ?? shards.reduce((acc, s) => acc + s.datum.total, 0n);
-      const liveTotal = shards.reduce((acc, s) => acc + s.datum.total, 0n);
-      const liveLeft = shards.reduce((acc, s) => acc + s.datum.remaining, 0n);
-      const gone = file ? file.shards.length - shards.length : 0;
-      allocated += posted;
-      claimed += liveTotal - liveLeft;
-      remaining += liveLeft;
-      if (file?.balanceDays !== undefined) balanceDays += parseFixed(file.balanceDays);
-      console.log(
-        `  epoch ${n}: allocated ${posted}, claimed ${liveTotal - liveLeft}, remaining ${liveLeft}` +
-          (gone > 0 ? ` (${gone} shard(s) closed: claimed out, vetoed or reclaimed)` : "") +
-          (file?.balanceDays !== undefined ? `, ${file.balanceDays} balance-days` : ""),
-      );
-    }
-    console.log(`  allocated:       ${allocated}`);
-    console.log(`  claimed:         ${claimed} (from shards still open)`);
-    console.log(`  remaining:       ${remaining}`);
-    if (balanceDays > 0n) {
-      console.log(`  balance-days:    ${decimal(balanceDays, 1000n)}`);
-      console.log(`  per balance-day: ${decimal(allocated * 1000n, balanceDays)}`);
-    }
+    const summary = summarizeCampaign(id, campaign, await engine.shards(id), localEpochs(id));
+    for (const line of formatCampaignSummary(summary)) console.log(line);
   }
+}
+
+/**
+ * Read every holder of an asset now and append the snapshot to a snapshots
+ * file. Needs a provider, not a wallet.
+ */
+async function snapshotCommand(args: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args,
+    options: {
+      asset: { type: "string" },
+      out: { type: "string", default: "snapshots.json" },
+      exclude: { type: "string", multiple: true },
+      "allow-empty": { type: "boolean" },
+    },
+  });
+  if (values.asset === undefined) {
+    throw new Error("usage: snapshot --asset POLICY.NAME [--out FILE] [--exclude CRED]... [--allow-empty]");
+  }
+  const asset = parseAsset(values.asset);
+  const exclude = (values.exclude ?? []).map(parseCredential);
+  // Read the file first: a malformed one fails before anything is fetched.
+  const existing = existsSync(values.out) ? snapshotsFromJson(readFileSync(values.out, "utf-8")) : null;
+
+  const env = requireEnv({ wallet: false, blueprint: false });
+  const provider = createProvider(env.provider);
+  const time = await chainTime(provider);
+  const { holders, source } = await fetchHoldersFrom(provider, asset, holderSources(env.provider));
+  const { rewardable, skipped } = splitRewardable(holders);
+  if (rewardable.length === 0 && !values["allow-empty"]) {
+    throw new Error(
+      `No address holds ${assetText(asset)}: check the policy id and the hex name. ` +
+        "Pass --allow-empty to record an empty snapshot all the same.",
+    );
+  }
+
+  const file = appendSnapshot(existing, {
+    time,
+    asset: assetText(asset),
+    network: networkName(env),
+    holders: rewardable,
+    exclude,
+  });
+  // Write beside the file and rename over it: a run cut short never leaves
+  // the record of earlier snapshots half written.
+  writeFileSync(`${values.out}.tmp`, `${snapshotFileToJson(file)}\n`);
+  renameSync(`${values.out}.tmp`, values.out);
+  const held = rewardable.reduce((acc, h) => acc + h.quantity, 0n);
+  console.log(`Snapshot at ${iso(time)}: ${rewardable.length} holder(s), ${held} in all (from ${source}).`);
+  if (skipped.length > 0) {
+    console.log(`  skipped ${skipped.length} Byron address(es): they cannot receive rewards.`);
+  }
+  console.log(`  ${values.out}: ${file.snapshots.length} snapshot(s), period ${iso(file.start)} to ${iso(file.end)}.`);
+  if (file.exclude.length > 0) {
+    console.log(`  excluded from rewards: ${file.exclude.map(credentialText).join(", ")}`);
+  }
+}
+
+/**
+ * Mint a demo token under a policy only this wallet can sign for, paying each
+ * recipient in the same transaction.
+ */
+async function demoTokenCommand(args: string[]): Promise<void> {
+  const { values } = parseArgs({
+    args,
+    options: { name: { type: "string" }, to: { type: "string", multiple: true } },
+  });
+  if (values.name === undefined || values.to === undefined || values.to.length === 0) {
+    throw new Error("usage: demo-token --name NAME --to ADDR=QTY [--to ADDR=QTY]...");
+  }
+  const recipients = values.to.map(parseRecipient);
+  const env = requireEnv({ blueprint: false });
+  const { wallet, provider } = await createWalletFromEnv(env);
+  const address = await wallet.getChangeAddress();
+  if (await topupOnDevnet(provider, address, "10000")) {
+    console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
+  }
+  const key = paymentCredentialOf(address);
+  if (key.kind !== "key") throw new Error("The wallet's address has no payment key to sign the policy with");
+
+  const builder = new TxBuilder({ network: await resolveNetwork(env, provider), provider });
+  const { built, policyId, assetName, minted } = await buildDemoToken({
+    builder,
+    payer: wallet,
+    keyHash: key.hash,
+    name: values.name,
+    recipients,
+  });
+  const txHash = await submit(built, provider, address);
+  console.log(`Minted ${minted} ${values.name} under a policy only this wallet can sign for.`);
+  console.log(`  tx: ${txHash}`);
+  console.log(`  policy id: ${policyId}`);
+  console.log(`  asset:     ${assetText({ policyId, assetName })}   (for snapshot --asset)`);
+  for (const r of recipients) console.log(`  ${r.quantity} to ${r.address}`);
 }
 
 async function main(): Promise<void> {
@@ -669,6 +756,10 @@ async function main(): Promise<void> {
       return verifyEpochCommand(args);
     case "report":
       return report(args);
+    case "snapshot":
+      return snapshotCommand(args);
+    case "demo-token":
+      return demoTokenCommand(args);
     case "help":
     case "--help":
       console.log(USAGE);

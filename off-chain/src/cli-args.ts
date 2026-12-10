@@ -43,6 +43,29 @@ export function parseReward(text: string): RewardAsset {
   return { policyId: match[1]!, assetName: match[2]! };
 }
 
+/** A native asset, as for a reward but never ada: POLICY.NAME (or POLICYNAME) in hex. */
+export function parseAsset(text: string): RewardAsset {
+  let asset: RewardAsset;
+  try {
+    asset = parseReward(text);
+  } catch {
+    throw new Error(`Not an asset: ${text} (POLICY.NAME, both in hex)`);
+  }
+  if (asset.policyId === "") throw new Error("Not a native asset: give POLICY.NAME in hex, not ada");
+  return asset;
+}
+
+/** A recipient: ADDR=QTY, the quantity a positive whole number. */
+export function parseRecipient(text: string): { address: string; quantity: bigint } {
+  const at = text.lastIndexOf("=");
+  const address = text.slice(0, Math.max(at, 0)).trim();
+  const quantity = text.slice(at + 1).trim();
+  if (at < 0 || !address.startsWith("addr") || !/^\d+$/.test(quantity) || BigInt(quantity) === 0n) {
+    throw new Error(`Not a recipient: ${text} (ADDR=QTY, a bech32 address and a positive quantity)`);
+  }
+  return { address, quantity: BigInt(quantity) };
+}
+
 /** A whole, non-negative number. */
 export function parseAmount(text: string | undefined, what: string): bigint {
   if (text === undefined || !/^\d+$/.test(text.trim())) throw new Error(`${what} must be a whole number`);

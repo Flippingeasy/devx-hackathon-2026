@@ -3,10 +3,12 @@ import { describe, expect, it } from "vitest";
 
 import {
   parseAmount,
+  parseAsset,
   parseCredential,
   parseDuration,
   parseFixed,
   parseIndex,
+  parseRecipient,
   parseReward,
   parseWhen,
 } from "./cli-args.js";
@@ -41,6 +43,21 @@ describe("CLI arguments", () => {
     expect(parseReward(`${"ab".repeat(28)}524557`)).toEqual({ policyId: "ab".repeat(28), assetName: "524557" });
     expect(parseReward("ab".repeat(28))).toEqual({ policyId: "ab".repeat(28), assetName: "" });
     expect(() => parseReward(`${"ab".repeat(28)}.5`)).toThrow(/reward asset/);
+  });
+
+  it("reads native assets as rewards are read, but never ada", () => {
+    expect(parseAsset(`${"ab".repeat(28)}.44454D4F`)).toEqual({ policyId: "ab".repeat(28), assetName: "44454d4f" });
+    expect(() => parseAsset("lovelace")).toThrow(/native asset/);
+    expect(() => parseAsset(`${"ab".repeat(28)}.DEMO`)).toThrow(/Not an asset/);
+  });
+
+  it("reads recipients", () => {
+    const address = vestingScriptAddress(0);
+    expect(parseRecipient(`${address}=1000`)).toEqual({ address, quantity: 1000n });
+    expect(() => parseRecipient(address)).toThrow(/ADDR=QTY/);
+    expect(() => parseRecipient(`${address}=0`)).toThrow(/positive/);
+    expect(() => parseRecipient(`${address}=1.5`)).toThrow(/ADDR=QTY/);
+    expect(() => parseRecipient("alice=5")).toThrow(/bech32/);
   });
 
   it("reads numbers", () => {

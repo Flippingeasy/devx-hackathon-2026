@@ -19,9 +19,15 @@ The engine takes its fee on chain when a budget is deposited.
 AlphaGrowth's *Cardano DeFi Ecosystem Audit* (18 September 2026) scores
 Cardano's incentive and points infrastructure 28.8 out of 100, the
 second-lowest of its 25 categories. It found tools that hand out tokens, but
-none that offers campaign configuration, verifiable reward accounting or public
-campaign reporting. This project builds those three; attributing rewards to a
-campaign on chain is the next step.
+none that offers campaign configuration, on-chain attribution of rewards to a
+campaign, verifiable reward accounting or public campaign reporting.
+
+This project builds all four. A campaign's terms live on chain. Every reward
+is paid from a shard that names its campaign and epoch. The reward lists are
+published and bound to the chain by their roots, so anyone can recompute them.
+And the web app and the `report` command reconcile what each campaign funded,
+allocated and paid against the balances that earned it. What it does not do yet
+is prove on chain which deposits a campaign attracted; that is the next step.
 
 ## How it works
 

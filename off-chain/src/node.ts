@@ -12,6 +12,7 @@ import {
 
 import type { OutRef } from "./engine/data.js";
 import { CampaignEngine } from "./engine/engine.js";
+import type { HolderSource } from "./engine/snapshots.js";
 import { chainTime, ProtocolSettings, type SettingsDeployment } from "./settings.js";
 
 // Node-only helpers: reading configuration from the environment, persisting
@@ -68,10 +69,14 @@ const PROVIDERS = ["blockfrost", "demeter", "koios"] as const;
  * details, and the gitignored `.env.local` for secrets) without overriding
  * anything already set in `process.env`.
  *
- * Always requires MNEMONIC. CARDANO_NETWORK is optional (preview | preprod |
- * mainnet; default preview). A chosen provider needs its key, except Koios.
+ * Requires MNEMONIC unless `wallet` is false (for commands that only read the
+ * chain). CARDANO_NETWORK is optional (preview | preprod | mainnet; default
+ * preview). A chosen provider needs its key, except Koios.
  */
-export function loadEnv(envFiles = ["../.env", ".env.local", ".env"]): EnvResult {
+export function loadEnv(
+  envFiles = ["../.env", ".env.local", ".env"],
+  options: { wallet?: boolean } = {},
+): EnvResult {
   for (const path of envFiles) {
     if (existsSync(path)) loadDotenv({ path, override: false });
   }
@@ -101,15 +106,42 @@ export function loadEnv(envFiles = ["../.env", ".env.local", ".env"]): EnvResult
     provider = { kind: "koios", network: net, apiKey: env("KOIOS_API_KEY") || undefined };
   }
 
-  // A signing wallet is needed in every mode.
+  // A signing wallet is needed in every mode, except to only read.
   const mnemonic = env("MNEMONIC");
-  if (!mnemonic) missing.push("MNEMONIC");
+  if (!mnemonic && options.wallet !== false) missing.push("MNEMONIC");
   if (missing.length > 0) return { ok: false, missing };
 
   return {
     ok: true,
-    env: { network: net, networkId: NETWORK_IDS[net], provider, mnemonic: mnemonic.split(/\s+/) },
+    env: {
+      network: net,
+      networkId: NETWORK_IDS[net],
+      provider,
+      mnemonic: mnemonic ? mnemonic.split(/\s+/) : [],
+    },
   };
+}
+
+/**
+ * Where a provider's holder lists come from: Blockfrost and Demeter serve
+ * Blockfrost's, Koios its own, and a devnet indexer is asked for Blockfrost's
+ * and then Koios's.
+ */
+export function holderSources(config: ProviderConfig): HolderSource[] {
+  switch (config.kind) {
+    case "blockfrost":
+    case "demeter":
+      return ["blockfrost"];
+    case "koios":
+      return ["koios"];
+    case "yaci":
+      return ["blockfrost", "koios"];
+  }
+}
+
+/** The network's name as files record it: "devnet" for a local devnet. */
+export function networkName(env: EngineEnv): string {
+  return env.provider.kind === "yaci" ? "devnet" : env.network;
 }
 
 /** A short name for the provider, for status output. */

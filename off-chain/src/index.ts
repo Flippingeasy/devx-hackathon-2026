@@ -14,4 +14,5 @@ export * from "./engine/engine.js";
 export * from "./engine/merkle.js";
 export * from "./engine/rewards.js";
 export * from "./engine/script.js";
+export * from "./engine/snapshots.js";
 export * from "./settings.js";

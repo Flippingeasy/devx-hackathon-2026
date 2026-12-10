@@ -112,5 +112,22 @@ verify-epoch epoch *args: _install
 report *args: _install
     npx tsx src/cli.ts report {{args}}
 
+# Read every holder of <asset> (POLICY.NAME, both hex) now and append the
+# snapshot to a snapshots file for allocate. A file's period runs from its
+# first snapshot to its latest, so run this when the epoch starts, on a
+# schedule while it runs, and when it ends, with a new file per epoch.
+# Needs a provider, not a wallet. Options: --out FILE (default
+# snapshots.json), --exclude CRED (repeatable: allocate skips it, a pool
+# script say; kept in the file), --allow-empty.
+snapshot asset *args: _install
+    npx tsx src/cli.ts snapshot --asset {{asset}} {{args}}
+
+# Mint a demo token under a policy only your wallet can sign for, and pay it
+# out in the same transaction: --to ADDR=QTY, repeatable. Prints the asset as
+# snapshot takes it. Example:
+#   just demo-token DEMO-LP --to addr_test1…=1000 --to addr_test1…=250
+demo-token name *args: _install
+    npx tsx src/cli.ts demo-token --name '{{name}}' {{args}}
+
 clean:
     @rm -rf node_modules dist

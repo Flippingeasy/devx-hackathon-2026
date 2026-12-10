@@ -1,0 +1,99 @@
+import type { Utxo } from "@meshsdk/core";
+import { describe, expect, it } from "vitest";
+
+import type { CampaignUtxo, ShardUtxo } from "./engine/builders.js";
+import type { CampaignDatum, ShardDatum } from "./engine/data.js";
+import { buildEpoch } from "./engine/rewards.js";
+import { formatCampaignSummary, summarizeCampaign } from "./report.js";
+
+// Offline: `report` sums tracked amounts. With an ada reward every engine
+// output also holds its min-ada as a deposit; none of it may show up as
+// budget, allocation, claim or remainder.
+
+const ID = "0f".repeat(28);
+const DEPOSIT = 1_400_000n;
+const OWNER = { payment: { kind: "key", hash: "0a".repeat(28) }, stake: null } as const;
+const ADA = 1_000_000n;
+
+const utxo = (lovelace: bigint, n: number): Utxo =>
+  ({ txHash: n.toString(16).padStart(64, "0"), outputIndex: 0, address: "addr_test1", value: { lovelace } }) as Utxo;
+
+const campaignDatum: CampaignDatum = {
+  id: ID,
+  owner: OWNER,
+  operator: OWNER.payment,
+  rewardPolicy: "",
+  rewardName: "",
+  budget: 80n * ADA,
+  window: 60_000,
+  vestDuration: 60_000,
+  recoveryGrace: 60_000,
+  claimDeadline: 1_800_000_000_000,
+  nextEpoch: 1,
+};
+const campaign: CampaignUtxo = { utxo: utxo(campaignDatum.budget + DEPOSIT, 1), datum: campaignDatum };
+
+// Epoch 0: five rewards over two shards (2+3+4 and 5+6 ADA); 300 balance-days.
+const epoch = buildEpoch({
+  campaign: ID,
+  epoch: 0,
+  maxLeaves: 3,
+  balanceDays: "300.000",
+  allocations: [2n, 3n, 4n, 5n, 6n].map((amount, i) => ({
+    beneficiary: { kind: "key" as const, hash: (i + 1).toString(16).padStart(56, "0") },
+    amount: amount * ADA,
+  })),
+});
+
+// Shard 0 is on chain with 2 + 3 ADA claimed; shard 1 was vetoed.
+const shard0: ShardDatum = {
+  campaign: ID,
+  epoch: 0,
+  shard: 0,
+  root: epoch.shards[0]!.root,
+  total: 9n * ADA,
+  remaining: 4n * ADA,
+  leaves: 3,
+  claimed: "c0",
+  claimableAt: 1_700_000_000_000,
+  claimDeadline: campaignDatum.claimDeadline,
+  owner: OWNER,
+  rewardPolicy: "",
+  rewardName: "",
+  vestStart: 1_700_000_000_000,
+  vestEnd: 1_700_000_060_000,
+  recoveryTime: 1_700_000_120_000,
+};
+const live: ShardUtxo[] = [{ utxo: utxo(shard0.remaining + DEPOSIT, 2), datum: shard0 }];
+
+describe("report", () => {
+  it("reports tracked amounts, not the lovelace outputs hold", () => {
+    const summary = summarizeCampaign(ID, campaign, live, [epoch]);
+    expect(summary).toMatchObject({
+      open: true,
+      reward: "lovelace",
+      unallocated: 80n * ADA,
+      allocated: 20n * ADA,
+      claimed: 5n * ADA,
+      remaining: 4n * ADA,
+      balanceDaysMilli: 300_000n,
+    });
+    expect(summary.epochs).toEqual([
+      { epoch: 0, allocated: 20n * ADA, claimed: 5n * ADA, remaining: 4n * ADA, closedShards: 1, balanceDays: "300.000" },
+    ]);
+    const lines = formatCampaignSummary(summary);
+    expect(lines).toContain("  unallocated:     80000000");
+    expect(lines).toContain(
+      "  epoch 0: allocated 20000000, claimed 5000000, remaining 4000000 (1 shard(s) vetoed or reclaimed), 300.000 balance-days",
+    );
+    expect(lines).toContain("  per balance-day: 66666.666");
+  });
+
+  it("reports a closed campaign from its shards and epoch files", () => {
+    const summary = summarizeCampaign(ID, undefined, live, [epoch]);
+    expect(summary).toMatchObject({ open: false, reward: "lovelace", remaining: 4n * ADA });
+    expect(summary.unallocated).toBeUndefined();
+    expect(formatCampaignSummary(summary)[0]).toBe(`Campaign ${ID} (closed)`);
+    expect(summarizeCampaign(ID, undefined, [], []).reward).toBe("units");
+  });
+});

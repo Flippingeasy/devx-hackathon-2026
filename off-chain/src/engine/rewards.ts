@@ -465,23 +465,34 @@ export function allocationsFromJson(text: string): {
   };
 }
 
-/** Read balance snapshots: `{ start, end, budget?, exclude?, snapshots: [{ time, balances }] }`. */
-export function snapshotsFromJson(text: string): {
+/**
+ * A snapshots file: the input of `allocate`, which the `snapshot` command
+ * writes (see ./snapshots.ts). The epoch is [start, end); each snapshot's
+ * balances hold until the next snapshot.
+ */
+export type SnapshotFile = {
+  /** The asset the balances are of, as POLICY.NAME (hex), when recorded. */
+  asset?: string;
+  /** The network the balances were read on, when recorded. */
+  network?: string;
   start: number;
   end: number;
   budget?: bigint;
+  /** Credentials that do not qualify, such as a pool script. */
   exclude: Credential[];
+  /** Ordered by time. */
   snapshots: Snapshot[];
-} {
+};
+
+/**
+ * Read balance snapshots: `{ asset?, network?, start?, end?, budget?,
+ * exclude?, snapshots: [{ time, balances }] }`. Without `start` and `end`, the
+ * epoch runs from the first snapshot to the last.
+ */
+export function snapshotsFromJson(text: string): SnapshotFile {
   const json = asObject(JSON.parse(text), "snapshots file");
-  return {
-    start: asNumber(json.start, "start"),
-    end: asNumber(json.end, "end"),
-    ...(json.budget !== undefined && { budget: asBigInt(json.budget, "budget") }),
-    exclude: json.exclude === undefined
-      ? []
-      : asArray(json.exclude, "exclude").map((c, i) => asCredential(c, `exclude[${i}]`)),
-    snapshots: asArray(json.snapshots, "snapshots").map((value, i) => {
+  const snapshots = asArray(json.snapshots, "snapshots")
+    .map((value, i) => {
       const s = asObject(value, `snapshots[${i}]`);
       return {
         time: asNumber(s.time, `snapshots[${i}].time`),
@@ -497,6 +508,23 @@ export function snapshotsFromJson(text: string): {
           };
         }),
       };
-    }),
+    })
+    .sort((a, b) => a.time - b.time);
+  const first = snapshots[0]?.time;
+  const last = snapshots[snapshots.length - 1]?.time;
+  if ((json.start === undefined || json.end === undefined) && first === undefined) {
+    throw new Error("snapshots file: no snapshots, and no start and end");
+  }
+  return {
+    ...(typeof json.asset === "string" && { asset: json.asset }),
+    ...(typeof json.network === "string" && { network: json.network }),
+    start: json.start === undefined ? first! : asNumber(json.start, "start"),
+    end: json.end === undefined ? last! : asNumber(json.end, "end"),
+    ...(json.budget !== undefined && { budget: asBigInt(json.budget, "budget") }),
+    exclude:
+      json.exclude === undefined
+        ? []
+        : asArray(json.exclude, "exclude").map((c, i) => asCredential(c, `exclude[${i}]`)),
+    snapshots,
   };
 }
