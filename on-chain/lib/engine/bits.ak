@@ -1,6 +1,8 @@
 //// Claimed-leaf bitmap. Bit `i` lives in byte `i / 8` under mask
 //// `0x80 >> (i % 8)`, the same order as the standard library's `test_bit`.
 
+use aiken/collection/list
+use aiken/fuzz
 use aiken/math
 use aiken/primitive/bytearray
 
@@ -48,4 +50,39 @@ test set_then_test() {
 test set_keeps_other_bits() {
   let bits = empty(24) |> set(1) |> set(2)
   bits == #"600000"
+}
+
+// ------------------------------------------------------------------------------
+// Properties
+// ------------------------------------------------------------------------------
+
+/// A bitmap size up to 2,048 and two indices inside it.
+fn size_and_two_indices() -> Fuzzer<(Int, Int, Int)> {
+  fuzz.int_between(1, 2048)
+    |> fuzz.and_then(
+        fn(n) {
+          fuzz.both(fuzz.int_between(0, n - 1), fuzz.int_between(0, n - 1))
+            |> fuzz.map(
+                fn(pair) {
+                  let (i, j) = pair
+                  (n, i, j)
+                },
+              )
+        },
+      )
+}
+
+test prop_set_marks_exactly_one_bit(sample via size_and_two_indices()) {
+  let (n, i, _) = sample
+  let bits = set(empty(n), i)
+  and {
+    is_set(bits, i),
+    bytearray.length(bits) == ( n + 7 ) / 8,
+    list.count(list.range(0, n - 1), fn(k) { is_set(bits, k) }) == 1,
+  }
+}
+
+test prop_setting_two_bits_commutes(sample via size_and_two_indices()) {
+  let (n, i, j) = sample
+  i == j || set(set(empty(n), i), j) == set(set(empty(n), j), i)
 }

@@ -7,6 +7,7 @@
 
 use aiken/collection/list
 use aiken/crypto.{blake2b_256}
+use aiken/fuzz
 use aiken/primitive/bytearray
 use cardano/address.{Credential, Script, VerificationKey}
 use engine/types.{ProofStep}
@@ -289,10 +290,123 @@ test short_sibling_hash_is_rejected() fail {
   )
 }
 
+// The off-chain builder (`off-chain/src/engine/merkle.ts`) computes this root
+// for the same five leaves; its unit tests assert the same value.
+test ts_vector_matches() {
+  root_of(leaf_level(sample())) == (
+    #"681b0bcb2d9dca56b7bb4e0c7e7cec9508534df3465506476fc499b095b8114c",
+    1008,
+  )
+}
+
 test amount_above_u64_is_rejected() fail {
   leaf_hash(0, alice, 18_446_744_073_709_551_616) != #""
 }
 
 test negative_amount_is_rejected() fail {
   leaf_hash(0, alice, -1) != #""
+}
+
+// ------------------------------------------------------------------------------
+// Properties, over random trees
+// ------------------------------------------------------------------------------
+
+/// A tree of 1 to 40 leaves with random beneficiaries and amounts.
+pub fn any_leaves(max: Int) -> Fuzzer<List<Leaf>> {
+  fuzz.list_between(
+    fuzz.both(fuzz.bytearray_fixed(28), fuzz.int_between(1, 1_000_000_000_000)),
+    1,
+    max,
+  )
+    |> fuzz.map(
+        fn(entries) {
+          list.indexed_map(
+            entries,
+            fn(i, entry) {
+              let (hash, amount) = entry
+              Leaf {
+                index: i,
+                beneficiary: if amount % 2 == 0 {
+                  VerificationKey(hash)
+                } else {
+                  Script(hash)
+                },
+                amount,
+              }
+            },
+          )
+        },
+      )
+}
+
+/// A random tree and the position of one of its leaves.
+pub fn leaves_and_position(max: Int) -> Fuzzer<(List<Leaf>, Int)> {
+  any_leaves(max)
+    |> fuzz.and_then(
+        fn(leaves) {
+          fuzz.int_between(0, list.length(leaves) - 1)
+            |> fuzz.map(fn(position) { (leaves, position) })
+        },
+      )
+}
+
+test prop_every_leaf_verifies_and_the_root_is_the_sum(leaves via any_leaves(40)) {
+  all_verify(leaves)
+}
+
+test prop_a_leaf_never_verifies_for_a_larger_amount(
+  sample via leaves_and_position(40),
+) {
+  let (leaves, position) = sample
+  let level = leaf_level(leaves)
+  let (root, total) = root_of(level)
+  expect Some(leaf) = list.at(leaves, position)
+  !verify(
+    root,
+    total,
+    leaf.index,
+    leaf.beneficiary,
+    leaf.amount + 1,
+    proof_of(level, position),
+  )
+}
+
+test prop_a_leaf_never_verifies_under_another_index(
+  sample via leaves_and_position(40),
+) {
+  let (leaves, position) = sample
+  let level = leaf_level(leaves)
+  let (root, total) = root_of(level)
+  expect Some(leaf) = list.at(leaves, position)
+  !verify(
+    root,
+    total,
+    leaf.index + 1,
+    leaf.beneficiary,
+    leaf.amount,
+    proof_of(level, position),
+  )
+}
+
+test prop_a_changed_sibling_sum_never_verifies(
+  sample via leaves_and_position(40),
+) {
+  // Shifting value between a leaf and its sibling keeps the total but changes
+  // the hash, so the root no longer matches.
+  let (leaves, position) = sample
+  let level = leaf_level(leaves)
+  let (root, total) = root_of(level)
+  expect Some(leaf) = list.at(leaves, position)
+  when proof_of(level, position) is {
+    [] -> True
+    [first, ..rest] ->
+      first.sum == 0 || !verify(
+        root,
+        total,
+        leaf.index,
+        leaf.beneficiary,
+        leaf.amount + 1,
+        [ProofStep { ..first, sum: first.sum - 1 }, ..rest],
+      )
+  }
 }

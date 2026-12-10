@@ -53,7 +53,7 @@ wrapped in a single-field record:
 type ProtocolSettings { params: EngineParams }
 type EngineParams {
   paused: Bool,          -- blocks create, top-up and post; never claims, vetoes or reclaims
-  fee_bps: Int,          -- fee on every deposit into a campaign, in basis points
+  fee_bps: Int,          -- fee on every deposit into a campaign, in basis points (the engine caps it at 1,000)
   fee_address: Address,  -- where fees are paid
   guardian: Credential,  -- may veto any pending epoch
   min_window: Int,       -- shortest challenge window a campaign may use, in ms
@@ -164,7 +164,24 @@ from node preimages.
 
 Here "now" means:
 - for claims and reclaims, the validity range's finite lower bound;
-- for posts and vetoes, its finite upper bound.
+- for creation, posts and vetoes, its finite upper bound. The ledger's upper
+  bound is exclusive, so a transaction whose upper bound is `t` is included
+  strictly before `t`.
+
+**The fee** on a deposit of `amount` is
+`ceil(amount × min(fee_bps, 1000) / 10000)`, in the reward asset:
+- The rate comes from Settings, but the engine never charges more than 10%,
+  whatever Settings says.
+- The fee is rounded up, so a deposit that owes a fraction of a unit pays one
+  unit. Splitting a deposit into small pieces never avoids the fee.
+
+**Nothing but the paid amount leaves.** A continuation holds everything its
+input held, except exactly what the action pays out:
+- its reward asset falls by no more than that amount;
+- when the reward is not ada, its ada does not fall at all.
+
+Ada and reward funds beyond the tracked `budget` or `remaining` therefore stay
+locked until the UTxO is closed, vetoed or reclaimed.
 
 ### Create campaign
 
@@ -182,7 +199,7 @@ The transaction:
 - value holds nothing else besides ada.
 
 **`outputs[fee_ix]`:**
-- pays `fee_address` at least `budget × fee_bps / 10000` of the reward asset;
+- pays `fee_address` at least the fee on `budget`;
 - is not required when that fee is 0.
 
 Settings must not be paused.
@@ -193,8 +210,8 @@ Spend redeemer `TopUp { cont_ix, amount, fee_ix }`.
 
 - The owner authorizes, with `amount > 0`, and the protocol is not paused.
 - This is the only engine input, and nothing is minted under the engine policy.
-- The continuation at `cont_ix` keeps the same address and datum except `budget += amount`, and holds the new budget and the NFT.
-- The fee output at `fee_ix` pays at least `amount × fee_bps / 10000` to `fee_address`.
+- The continuation at `cont_ix` keeps the same address and datum except `budget += amount`. It holds the NFT, the new budget, and at least `amount` more of the reward asset than the input did.
+- The fee output at `fee_ix` pays at least the fee on `amount` to `fee_address`.
 
 ### Post epoch
 
@@ -210,7 +227,7 @@ Spend redeemer `PostEpoch { cont_ix, shards }`, together with mint `MintShards`.
 - the totals add up to no more than `budget`.
 
 **Outputs:**
-- **`outputs[cont_ix]`:** the campaign continuation, at the same address, with `budget -= Σ total` and `next_epoch += 1`. It still holds the budget and the NFT.
+- **`outputs[cont_ix]`:** the campaign continuation, at the same address, with `budget -= Σ total` and `next_epoch += 1`. It still holds the NFT and everything the input held except the allocated `Σ total`.
 - **`outputs[cont_ix + 1 + i]`** for each `i`:
   - at the campaign's address;
   - its `Shard` datum built from `shards[i]`: `epoch = next_epoch`, `shard = i`, `remaining = total`, `claimed = zeros(ceil(leaves/8))`, the vesting schedule derived from `claimable_at`, and the remaining fields copied from the campaign;
@@ -228,12 +245,12 @@ Spend redeemer `Claim { cont_ix, claims }`, on a shard.
   - the item's bit is still clear, and is then set;
   - `amount > 0`;
   - the proof verifies;
-  - **`outputs[cont_ix + 1 + k]`** sits at `Address(Script(vesting_hash), None)` and holds at least `amount` of the reward asset;
+  - **`outputs[cont_ix + 1 + k]`** sits at `Address(Script(vesting_hash), None)`, holds at least `amount` of the reward asset, holds nothing besides ada and the reward asset, and carries no reference script;
   - that output's inline datum is exactly `VestingDatum { beneficiary, locker: owner.payment_credential, vesting: [VestedAsset(reward_policy, reward_name, amount)], start_time: vest_start, end_time: vest_end, recovery_time }`.
 - **`outputs[cont_ix]`** is the continuation:
   - same address;
   - the datum is unchanged except for the new `claimed` and `remaining -= Σ amount`;
-  - holds at least the new `remaining` and the shard token, and nothing else besides ada.
+  - holds the shard token and everything the input held except the amounts paid, and nothing else besides ada and the reward asset.
 
 Several shards may be claimed in one transaction. Each one's outputs are
 positional, so no output can satisfy two shards.
@@ -242,8 +259,8 @@ positional, so no output can satisfy two shards.
 
 Spend redeemer `Veto { out_ix }`, on a shard.
 
-- `now < claimable_at`.
-- The owner or the guardian authorizes; the guardian is read from Settings.
+- The upper bound is at most `claimable_at`, so the veto lands strictly before claims open.
+- The owner or the guardian authorizes; the guardian is read from Settings. An owner's veto needs no Settings reference.
 - This is the only engine input, and the shard token is burned.
 - `outputs[out_ix]` pays the owner's address at least `remaining` of the reward asset.
 
@@ -270,10 +287,46 @@ Spend redeemer `Close`, on a campaign.
 3. **One payment per leaf:** a leaf's bit flips once, and the amount paid equals the leaf's amount.
 4. **Optimistic window:** nothing in an epoch can be claimed before `claimable_at`. Until then, the owner or the guardian can veto it and refund it in full. Every shard carries its own root, so no claim can ever use a stale or pending root.
 5. **Exact vesting:** every claim output has the claimant as beneficiary and the campaign's schedule, locker and recovery time. One output belongs to one leaf.
-6. **On-chain fee:** the fee is paid on every deposit, at the Settings rate in force when the deposit is made.
+6. **On-chain fee:** the fee is paid on every deposit, at the Settings rate in force when the deposit is made, rounded up and never above 10%.
 7. **Authenticity:** shard tokens are minted only when a campaign UTxO is spent with `PostEpoch`, and only the creation transaction can mint the campaign NFT.
 8. **Pause safety:** pausing stops only new money and new epochs. Claims, vetoes, reclaims and closing always stay available.
 9. **No mixing:** create, top-up, post, veto, reclaim and close each run alone among engine inputs. Only claims batch.
+10. **No skimming:** a continuation keeps everything its input held, less exactly what the action pays out. Claim outputs hold only ada and the reward asset, with no reference script.
+
+## Deposits
+
+Every output needs the ledger's minimum ada. The off-chain builders provide it
+as follows; the validator only requires that it never leaves early (invariant 10).
+
+| Output | Who provides its min-ada | Where it ends up |
+|---|---|---|
+| Campaign | the funder, at creation | with the funder, at close |
+| Shard | the operator, at posting | with the funder, at veto or reclaim |
+| Vesting | whoever submits the claim | with the beneficiary, on full withdrawal |
+| Fee | the depositor | with the fee address |
+
+For an ada reward the builders add the min-ada on top of the tracked amount.
+The whole `budget` or `remaining` can then be paid out without the output
+falling below the minimum, and no claimant ever has to top up a shard.
+
+## Limits and trust
+
+- **The operator is trusted for liveness, not for solvency.** A wrong root
+  cannot pay out more than its total, and it cannot pay anything before the
+  window closes. What stops a wrong root is a veto, so someone must watch: the
+  funder, the guardian, or anyone who alerts them. `verify-epoch` recomputes
+  every root from the published file.
+- **Well-formed trees are the operator's job.** A tree whose leaves share an
+  index, or carry an index at or beyond `leaves`, locks those leaves out until
+  the funds are reclaimed. The watcher checks both.
+- **Late claims race the reclaim.** A claim has no deadline check; after
+  `claim_deadline` a leaf can still be claimed until someone reclaims the shard.
+- **Refunds carry no datum requirement.** Veto and reclaim pay the owner's
+  address and do not constrain the output's datum. An owner that is a script
+  must be able to spend an output with any datum, or none.
+- **Rewards are split-neutral, not Sybil-proof.** Pro-rata rewards make
+  splitting a position pointless, but they cannot tell one person from many.
+- **Not audited.** ContractsLibrary v0.x is itself a pre-release.
 
 ## Off-chain loop
 

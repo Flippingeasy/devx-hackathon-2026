@@ -11,6 +11,7 @@
 use aiken/collection/dict
 use aiken/collection/list
 use aiken/crypto.{ScriptHash, blake2b_224}
+use aiken/fuzz
 use aiken/interval.{Finite}
 use aiken/primitive/bytearray
 use cardano/address.{Address, Script, VerificationKey}
@@ -36,6 +37,9 @@ pub const max_shards = 16
 
 /// Most leaves one shard may hold (a 256-byte bitmap).
 pub const max_leaves = 2048
+
+/// The highest fee the engine ever charges, whatever Settings says: 10%.
+pub const max_fee_bps = 1000
 
 validator engine(
   settings_policy: PolicyId,
@@ -77,6 +81,13 @@ validator engine(
           cont.datum == InlineDatum(continuation),
           cont.reference_script == None,
           assets.quantity_of(cont.value, c.reward_policy, c.reward_name) >= budget,
+          keeps_value(
+            own_input.output.value,
+            cont.value,
+            c.reward_policy,
+            c.reward_name,
+            allocated,
+          ),
           assets.quantity_of(cont.value, own_hash, nft) == 1,
           holds_only(cont.value, c.reward_policy, c.reward_name, own_hash, nft),
           shards_ok(
@@ -116,6 +127,13 @@ validator engine(
           cont.datum == InlineDatum(continuation),
           cont.reference_script == None,
           assets.quantity_of(cont.value, c.reward_policy, c.reward_name) >= budget,
+          keeps_value(
+            own_input.output.value,
+            cont.value,
+            c.reward_policy,
+            c.reward_name,
+            -amount,
+          ),
           assets.quantity_of(cont.value, own_hash, nft) == 1,
           holds_only(cont.value, c.reward_policy, c.reward_name, own_hash, nft),
           fee_paid(
@@ -165,6 +183,13 @@ validator engine(
           cont.datum == InlineDatum(continuation),
           cont.reference_script == None,
           assets.quantity_of(cont.value, d.reward_policy, d.reward_name) >= remaining,
+          keeps_value(
+            own_input.output.value,
+            cont.value,
+            d.reward_policy,
+            d.reward_name,
+            paid,
+          ),
           assets.quantity_of(cont.value, own_hash, token) == 1,
           holds_only(cont.value, d.reward_policy, d.reward_name, own_hash, token),
         }
@@ -369,7 +394,66 @@ fn holds_only(
   )
 }
 
+/// The value holds only ada and the reward asset.
+fn only_reward(
+  value: Assets,
+  reward_policy: PolicyId,
+  reward_name: AssetName,
+) -> Bool {
+  list.all(
+    assets.flatten(value),
+    fn(entry) {
+      let (policy, name, _) = entry
+      or {
+        policy == assets.ada_policy_id,
+        and {
+          policy == reward_policy,
+          name == reward_name,
+        },
+      }
+    },
+  )
+}
+
+/// `after` holds everything `before` held except at most `paid` of the reward
+/// asset. Whatever an action does not pay out stays locked, including ada and
+/// reward funds beyond the tracked amount, so no surplus can be skimmed. A
+/// negative `paid` demands that much more (a top-up).
+fn keeps_value(
+  before: Assets,
+  after: Assets,
+  reward_policy: PolicyId,
+  reward_name: AssetName,
+  paid: Int,
+) -> Bool {
+  let reward_kept =
+    assets.quantity_of(after, reward_policy, reward_name) >= assets.quantity_of(
+      before,
+      reward_policy,
+      reward_name,
+    ) - paid
+  if reward_policy == assets.ada_policy_id {
+    reward_kept
+  } else {
+    reward_kept && assets.lovelace_of(after) >= assets.lovelace_of(before)
+  }
+}
+
+/// The fee on a deposit of `amount` at `fee_bps`, capped at `max_fee_bps`.
+/// Rounded up: any deposit that owes a fraction of a unit pays one unit, so
+/// splitting a deposit into small pieces never avoids the fee.
+pub fn fee_due(fee_bps: Int, amount: Int) -> Int {
+  let bps =
+    if fee_bps > max_fee_bps {
+      max_fee_bps
+    } else {
+      fee_bps
+    }
+  ( amount * bps + 9999 ) / 10000
+}
+
 /// The engine fee on `amount` reaches the fee address, in the reward asset.
+/// The rate comes from Settings, capped at `max_fee_bps`.
 fn fee_paid(
   params: EngineParams,
   reward_policy: PolicyId,
@@ -378,7 +462,7 @@ fn fee_paid(
   fee_ix: Int,
   outputs: List<Output>,
 ) -> Bool {
-  let fee = amount * params.fee_bps / 10000
+  let fee = fee_due(params.fee_bps, amount)
   if fee <= 0 {
     True
   } else {
@@ -495,6 +579,8 @@ fn claims_ok(
           ),
           out.address == vesting,
           out.datum == InlineDatum(lock),
+          out.reference_script == None,
+          only_reward(out.value, d.reward_policy, d.reward_name),
           assets.quantity_of(out.value, d.reward_policy, d.reward_name) >= item.amount,
         }
       claims_ok(
@@ -575,11 +661,15 @@ fn reward(amount: Int) -> Assets {
 }
 
 fn settings_ref(paused: Bool) -> Input {
+  settings_with(paused, 200)
+}
+
+fn settings_with(paused: Bool, fee_bps: Int) -> Input {
   let current: Data =
     ProtocolSettings {
       params: EngineParams {
         paused,
-        fee_bps: 200,
+        fee_bps,
         fee_address: address.from_verification_key(treasury_key),
         guardian: VerificationKey(guardian_key),
         min_window: hour,
@@ -1337,4 +1427,340 @@ test close_fails_without_burning_the_nft() fail {
 
 test burn_tokens_refuses_to_mint() fail {
   mint(BurnTokens, Transaction { ..placeholder, mint: assets.from_asset(own, "x", 1) })
+}
+
+
+// ------------------------------------------------------------------------------
+// Tests: fee rate cap and rounding
+// ------------------------------------------------------------------------------
+
+test fee_is_capped_at_ten_percent() {
+  // Settings asks for 50%; the engine charges its 10% cap.
+  let tx = create_tx(the_campaign(), 10_000, 1_000, False)
+  create(Transaction { ..tx, reference_inputs: [settings_with(False, 5_000)] })
+}
+
+test create_fails_below_the_capped_fee() fail {
+  let tx = create_tx(the_campaign(), 10_000, 999, False)
+  create(Transaction { ..tx, reference_inputs: [settings_with(False, 5_000)] })
+}
+
+test a_zero_rate_charges_nothing() {
+  let tx = create_tx(the_campaign(), 10_000, 0, False)
+  create(Transaction { ..tx, reference_inputs: [settings_with(False, 0)] })
+}
+
+test fee_rounds_up_on_a_small_top_up() {
+  // 2% of 49 units is 0.98 of a unit: one unit is owed.
+  let c = the_campaign()
+  top_up(c, 49, top_up_tx(c, 49, 1, owner_key))
+}
+
+test small_top_up_cannot_skip_the_fee() fail {
+  let c = the_campaign()
+  top_up(c, 49, top_up_tx(c, 49, 0, owner_key))
+}
+
+// ------------------------------------------------------------------------------
+// Tests: nothing but the paid amount leaves a UTxO
+// ------------------------------------------------------------------------------
+
+/// A campaign UTxO holding 2,000 more of the reward asset than its budget says.
+fn overfunded_input(c: CampaignDatum) -> Input {
+  Input {
+    output_reference: oref(1),
+    output: Output {
+      ..campaign_output(c),
+      value: reward(c.budget + 2_000) |> assets.add(own, nft_name(c.id), 1),
+    },
+  }
+}
+
+test post_keeps_untracked_reward_funds_locked() {
+  let c = the_campaign()
+  let tx = post_tx(c, two_specs())
+  expect [cont, first, second] = tx.outputs
+  let kept =
+    Output {
+      ..cont,
+      value: reward(1_000 + 2_000) |> assets.add(own, nft_name(c.id), 1),
+    }
+  post(
+    c,
+    two_specs(),
+    Transaction {
+      ..tx,
+      inputs: [overfunded_input(c)],
+      outputs: [kept, first, second],
+    },
+  )
+}
+
+test post_cannot_skim_untracked_reward_funds() fail {
+  // The continuation holds the new budget exactly, but the input held 2,000
+  // more than its budget: those must stay.
+  let c = the_campaign()
+  let tx = post_tx(c, two_specs())
+  post(c, two_specs(), Transaction { ..tx, inputs: [overfunded_input(c)] })
+}
+
+test post_cannot_skim_ada() fail {
+  let c = the_campaign()
+  let tx = post_tx(c, two_specs())
+  expect [cont, first, second] = tx.outputs
+  let skimmed =
+    Output {
+      ..cont,
+      value: assets.from_lovelace(1_999_999)
+        |> assets.add(test_reward_policy, test_reward_name, 1_000)
+        |> assets.add(own, nft_name(c.id), 1),
+    }
+  post(c, two_specs(), Transaction { ..tx, outputs: [skimmed, first, second] })
+}
+
+test claim_cannot_skim_ada() fail {
+  let d = shard_a()
+  let items = [item(leaves_a(), 0)]
+  let tx = claim_tx(d, items, d.claimable_at)
+  expect [cont, lock] = tx.outputs
+  let skimmed =
+    Output {
+      ..cont,
+      value: assets.from_lovelace(1_999_999)
+        |> assets.add(test_reward_policy, test_reward_name, 3_000)
+        |> assets.add(own, shard_token_name(d.campaign), 1),
+    }
+  claim(d, items, Transaction { ..tx, outputs: [skimmed, lock] })
+}
+
+test top_up_must_add_the_amount() fail {
+  // The datum's budget grows by 5,000 but the value only by 4,999.
+  let c = the_campaign()
+  let tx = top_up_tx(c, 5_000, 100, owner_key)
+  expect [cont, fee] = tx.outputs
+  let short =
+    Output {
+      ..cont,
+      value: reward(14_999) |> assets.add(own, nft_name(c.id), 1),
+    }
+  top_up(c, 5_000, Transaction { ..tx, outputs: [short, fee] })
+}
+
+// ------------------------------------------------------------------------------
+// Tests: claim outputs are clean
+// ------------------------------------------------------------------------------
+
+test claim_fails_with_other_tokens_in_the_lock() fail {
+  let d = shard_a()
+  let items = [item(leaves_a(), 0)]
+  let tx = claim_tx(d, items, d.claimable_at)
+  expect [cont, lock] = tx.outputs
+  let stuffed =
+    Output { ..lock, value: lock.value |> assets.add(stranger_key, "junk", 1) }
+  claim(d, items, Transaction { ..tx, outputs: [cont, stuffed] })
+}
+
+test claim_fails_with_a_reference_script_on_the_lock() fail {
+  let d = shard_a()
+  let items = [item(leaves_a(), 0)]
+  let tx = claim_tx(d, items, d.claimable_at)
+  expect [cont, lock] = tx.outputs
+  claim(
+    d,
+    items,
+    Transaction {
+      ..tx,
+      outputs: [cont, Output { ..lock, reference_script: Some(stranger_key) }],
+    },
+  )
+}
+
+// ------------------------------------------------------------------------------
+// Tests: campaigns that pay in ada
+// ------------------------------------------------------------------------------
+
+const ada_budget = 500_000_000
+
+fn ada_campaign() -> CampaignDatum {
+  CampaignDatum {
+    ..the_campaign(),
+    reward_policy: assets.ada_policy_id,
+    reward_name: assets.ada_asset_name,
+    budget: ada_budget,
+  }
+}
+
+fn ada_create_tx(locked: Int, fee: Int) -> Transaction {
+  let c = ada_campaign()
+  Transaction {
+    ..placeholder,
+    inputs: [
+      Input {
+        output_reference: oref(7),
+        output: key_output(owner_key, assets.from_lovelace(600_000_000)),
+      },
+    ],
+    reference_inputs: [settings_ref(False)],
+    outputs: [
+      Output {
+        address: address.from_script(own),
+        value: assets.from_lovelace(locked) |> assets.add(own, nft_name(c.id), 1),
+        datum: inline(Campaign(c)),
+        reference_script: None,
+      },
+      key_output(treasury_key, assets.from_lovelace(fee)),
+    ],
+    mint: assets.from_asset(own, nft_name(c.id), 1),
+    validity_range: interval.between(0, hour),
+  }
+}
+
+test create_campaign_in_ada() {
+  create(ada_create_tx(ada_budget, 10_000_000))
+}
+
+test create_in_ada_fails_when_underfunded() fail {
+  create(ada_create_tx(ada_budget - 1, 10_000_000))
+}
+
+test create_in_ada_fails_when_fee_is_short() fail {
+  create(ada_create_tx(ada_budget, 9_999_999))
+}
+
+/// Shard A of an ada campaign. Its UTxO holds 4 ada beyond `remaining`, the
+/// deposit that keeps it above the ledger's minimum once claims drain it.
+fn ada_shard() -> ShardDatum {
+  shard_of(ada_campaign(), 0, spec_of(leaves_a()), post_hi + 2 * hour)
+}
+
+const ada_deposit = 4_000_000
+
+fn ada_shard_output(d: ShardDatum, lovelace: Int) -> Output {
+  Output {
+    address: address.from_script(own),
+    value: assets.from_lovelace(lovelace)
+      |> assets.add(own, shard_token_name(d.campaign), 1),
+    datum: inline(Shard(d)),
+    reference_script: None,
+  }
+}
+
+fn ada_claim_tx(d: ShardDatum, items: List<ClaimItem>, kept: Int) -> Transaction {
+  let next = after_claims(d, items)
+  Transaction {
+    ..placeholder,
+    inputs: [
+      Input {
+        output_reference: oref(3),
+        output: ada_shard_output(d, d.remaining + ada_deposit),
+      },
+    ],
+    outputs: [
+      ada_shard_output(next, kept),
+      ..list.map(
+        items,
+        fn(it) {
+          let raw: Data = lock_of(d, it)
+          Output {
+            address: vesting_address(test_vesting),
+            value: assets.from_lovelace(it.amount),
+            datum: InlineDatum(raw),
+            reference_script: None,
+          }
+        },
+      )
+    ],
+    validity_range: interval.between(d.claimable_at, d.claimable_at + hour),
+  }
+}
+
+test claim_in_ada() {
+  let d = ada_shard()
+  let items = [item(leaves_a(), 0), item(leaves_a(), 1)]
+  claim(d, items, ada_claim_tx(d, items, 1_000 + ada_deposit))
+}
+
+test claim_in_ada_cannot_take_the_deposit() fail {
+  // The continuation covers `remaining` but drops the shard's 4 ada deposit.
+  let d = ada_shard()
+  let items = [item(leaves_a(), 0), item(leaves_a(), 1)]
+  claim(d, items, ada_claim_tx(d, items, 1_000))
+}
+
+// ------------------------------------------------------------------------------
+// Properties
+// ------------------------------------------------------------------------------
+
+test prop_fee_is_the_capped_rate_rounded_up(
+  sample via fuzz.both(
+    fuzz.int_between(0, 20_000),
+    fuzz.int_between(1, 1_000_000_000_000_000),
+  ),
+) {
+  let (bps, amount) = sample
+  let rate =
+    if bps > max_fee_bps {
+      max_fee_bps
+    } else {
+      bps
+    }
+  let fee = fee_due(bps, amount)
+  and {
+    // Never less than the rate asks, and less than one unit more.
+    fee * 10000 >= amount * rate,
+    ( fee - 1 ) * 10000 < amount * rate || fee == 0,
+    // Never above a tenth of the deposit, plus the rounding unit.
+    fee <= amount / 10 + 1,
+  }
+}
+
+/// A random shard of up to 12 leaves and a selection of its leaves, in order.
+fn tree_and_batch() -> Fuzzer<(List<merkle.Leaf>, List<Int>)> {
+  merkle.any_leaves(12)
+    |> fuzz.and_then(
+        fn(leaves) {
+          fuzz.sublist(list.range(0, list.length(leaves) - 1))
+            |> fuzz.map(fn(positions) { (leaves, positions) })
+        },
+      )
+}
+
+test prop_any_batch_of_distinct_leaves_claims_and_conserves(
+  sample via tree_and_batch(),
+) {
+  let (leaves, positions) = sample
+  when positions is {
+    [] -> True
+    _ -> {
+      let d = shard_of(the_campaign(), 0, spec_of(leaves), post_hi + 2 * hour)
+      let items = list.map(positions, fn(position) { item(leaves, position) })
+      let paid = list.foldl(items, 0, fn(it, acc) { acc + it.amount })
+      let next = after_claims(d, items)
+      and {
+        claim(d, items, claim_tx(d, items, d.claimable_at)),
+        next.remaining == d.total - paid,
+        next.remaining >= 0,
+      }
+    }
+  }
+}
+
+test prop_a_paid_leaf_never_pays_again(
+  sample via merkle.leaves_and_position(12),
+) fail {
+  let (leaves, position) = sample
+  let fresh = shard_of(the_campaign(), 0, spec_of(leaves), post_hi + 2 * hour)
+  let d = after_claims(fresh, [item(leaves, position)])
+  let items = [item(leaves, position)]
+  claim(d, items, claim_tx(d, items, d.claimable_at))
+}
+
+test prop_no_leaf_claims_for_more_than_its_amount(
+  sample via merkle.leaves_and_position(12),
+) fail {
+  let (leaves, position) = sample
+  let d = shard_of(the_campaign(), 0, spec_of(leaves), post_hi + 2 * hour)
+  let honest = item(leaves, position)
+  let items = [ClaimItem { ..honest, amount: honest.amount + 1 }]
+  claim(d, items, claim_tx(d, items, d.claimable_at))
 }
