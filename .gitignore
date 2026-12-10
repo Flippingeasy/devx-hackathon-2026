@@ -4,6 +4,13 @@ build/
 dist/
 # Generated code (e.g. blueprint bundled into the off-chain library)
 *.generated.ts
+# The on-chain build's own copy of the blueprint; blueprint/plutus.json is the
+# one every other component reads.
+on-chain/plutus.json
+# Local devnet logs and shell history
+devnet/.yaci-devnet.log
+devnet/logs/
+devnet/yaci-cli.history
 
 # Dependencies
 node_modules/
