@@ -27,7 +27,7 @@ use contracts_library/vesting/types.{VestedAsset, VestingDatum} as vesting_types
 use engine/bits
 use engine/merkle
 use engine/types.{
-  Campaign, CampaignDatum, Claim, ClaimItem, Close, CreateCampaign, BurnTokens,
+  BurnTokens, Campaign, CampaignDatum, Claim, ClaimItem, Close, CreateCampaign,
   EngineDatum, EngineParams, MintAction, MintShards, PostEpoch, ProtocolSettings,
   Reclaim, Shard, ShardDatum, ShardSpec, SpendAction, TopUp, Veto,
 }
@@ -67,8 +67,9 @@ validator engine(
         let token = shard_token_name(c.id)
         let budget = c.budget - allocated
         expect Some(cont) = list.at(tx.outputs, cont_ix)
-        let continuation: Data =
-          Campaign(CampaignDatum { ..c, budget, next_epoch: c.next_epoch + 1 })
+        let continuation: Data = Campaign(
+          CampaignDatum { ..c, budget, next_epoch: c.next_epoch + 1 },
+        )
         and {
           is_authorized(c.operator, tx.extra_signatories, tx.withdrawals),
           !params.paused,
@@ -163,15 +164,14 @@ validator engine(
       Claim { cont_ix, claims } -> {
         expect Shard(d) = datum
         let token = shard_token_name(d.campaign)
-        let (claimed, paid) =
-          claims_ok(
-            d,
-            claims,
-            list.drop(tx.outputs, cont_ix + 1),
-            d.claimed,
-            0,
-            vesting_address(vesting_hash),
-          )
+        let (claimed, paid) = claims_ok(
+          d,
+          claims,
+          list.drop(tx.outputs, cont_ix + 1),
+          d.claimed,
+          0,
+          vesting_address(vesting_hash),
+        )
         let remaining = d.remaining - paid
         expect Some(cont) = list.at(tx.outputs, cont_ix)
         let continuation: Data = Shard(ShardDatum { ..d, claimed, remaining })
@@ -191,7 +191,13 @@ validator engine(
             paid,
           ),
           assets.quantity_of(cont.value, own_hash, token) == 1,
-          holds_only(cont.value, d.reward_policy, d.reward_name, own_hash, token),
+          holds_only(
+            cont.value,
+            d.reward_policy,
+            d.reward_name,
+            own_hash,
+            token,
+          ),
         }
       }
 
@@ -426,12 +432,11 @@ fn keeps_value(
   reward_name: AssetName,
   paid: Int,
 ) -> Bool {
-  let reward_kept =
-    assets.quantity_of(after, reward_policy, reward_name) >= assets.quantity_of(
-      before,
-      reward_policy,
-      reward_name,
-    ) - paid
+  let reward_kept = assets.quantity_of(after, reward_policy, reward_name) >= assets.quantity_of(
+    before,
+    reward_policy,
+    reward_name,
+  ) - paid
   if reward_policy == assets.ada_policy_id {
     reward_kept
   } else {
@@ -443,12 +448,11 @@ fn keeps_value(
 /// Rounded up: any deposit that owes a fraction of a unit pays one unit, so
 /// splitting a deposit into small pieces never avoids the fee.
 pub fn fee_due(fee_bps: Int, amount: Int) -> Int {
-  let bps =
-    if fee_bps > max_fee_bps {
-      max_fee_bps
-    } else {
-      fee_bps
-    }
+  let bps = if fee_bps > max_fee_bps {
+    max_fee_bps
+  } else {
+    fee_bps
+  }
   ( amount * bps + 9999 ) / 10000
 }
 
@@ -497,27 +501,26 @@ fn shards_ok(
       expect [out, ..outs_rest] = outs
       let c = ctx.campaign
       let vest_end = ctx.claimable_at + c.vest_duration
-      let expected: Data =
-        Shard(
-          ShardDatum {
-            campaign: c.id,
-            epoch: c.next_epoch,
-            shard: i,
-            root: spec.root,
-            total: spec.total,
-            remaining: spec.total,
-            leaves: spec.leaves,
-            claimed: bits.empty(spec.leaves),
-            claimable_at: ctx.claimable_at,
-            claim_deadline: c.claim_deadline,
-            owner: c.owner,
-            reward_policy: c.reward_policy,
-            reward_name: c.reward_name,
-            vest_start: ctx.claimable_at,
-            vest_end,
-            recovery_time: vest_end + c.recovery_grace,
-          },
-        )
+      let expected: Data = Shard(
+        ShardDatum {
+          campaign: c.id,
+          epoch: c.next_epoch,
+          shard: i,
+          root: spec.root,
+          total: spec.total,
+          remaining: spec.total,
+          leaves: spec.leaves,
+          claimed: bits.empty(spec.leaves),
+          claimable_at: ctx.claimable_at,
+          claim_deadline: c.claim_deadline,
+          owner: c.owner,
+          reward_policy: c.reward_policy,
+          reward_name: c.reward_name,
+          vest_start: ctx.claimable_at,
+          vest_end,
+          recovery_time: vest_end + c.recovery_grace,
+        },
+      )
       and {
         bytearray.length(spec.root) == 32,
         spec.total > 0,
@@ -528,7 +531,13 @@ fn shards_ok(
         out.reference_script == None,
         assets.quantity_of(out.value, c.reward_policy, c.reward_name) >= spec.total,
         assets.quantity_of(out.value, ctx.own_hash, ctx.token) == 1,
-        holds_only(out.value, c.reward_policy, c.reward_name, ctx.own_hash, ctx.token),
+        holds_only(
+          out.value,
+          c.reward_policy,
+          c.reward_name,
+          ctx.own_hash,
+          ctx.token,
+        ),
         shards_ok(rest, outs_rest, i + 1, ctx),
       }
     }
@@ -549,21 +558,20 @@ fn claims_ok(
     [] -> (claimed, paid)
     [item, ..rest] -> {
       expect [out, ..outs_rest] = outs
-      let lock: Data =
-        VestingDatum {
-          beneficiary: item.beneficiary,
-          locker: d.owner.payment_credential,
-          vesting: [
-            VestedAsset {
-              policy: d.reward_policy,
-              name: d.reward_name,
-              total: item.amount,
-            },
-          ],
-          start_time: d.vest_start,
-          end_time: d.vest_end,
-          recovery_time: d.recovery_time,
-        }
+      let lock: Data = VestingDatum {
+        beneficiary: item.beneficiary,
+        locker: d.owner.payment_credential,
+        vesting: [
+          VestedAsset {
+            policy: d.reward_policy,
+            name: d.reward_name,
+            total: item.amount,
+          },
+        ],
+        start_time: d.vest_start,
+        end_time: d.vest_end,
+        recovery_time: d.recovery_time,
+      }
       expect and {
           item.index >= 0,
           item.index < d.leaves,
@@ -665,16 +673,15 @@ fn settings_ref(paused: Bool) -> Input {
 }
 
 fn settings_with(paused: Bool, fee_bps: Int) -> Input {
-  let current: Data =
-    ProtocolSettings {
-      params: EngineParams {
-        paused,
-        fee_bps,
-        fee_address: address.from_verification_key(treasury_key),
-        guardian: VerificationKey(guardian_key),
-        min_window: hour,
-      },
-    }
+  let current: Data = ProtocolSettings {
+    params: EngineParams {
+      paused,
+      fee_bps,
+      fee_address: address.from_verification_key(treasury_key),
+      guardian: VerificationKey(guardian_key),
+      min_window: hour,
+    },
+  }
   let datum: Data = SettingsDatum { current, next: None, next_apply: None }
   Input {
     output_reference: oref(90),
@@ -754,7 +761,11 @@ fn leaves_a() -> List<merkle.Leaf> {
       beneficiary: VerificationKey(alice_key),
       amount: 3_000,
     },
-    merkle.Leaf { index: 1, beneficiary: VerificationKey(bob_key), amount: 2_000 },
+    merkle.Leaf {
+      index: 1,
+      beneficiary: VerificationKey(bob_key),
+      amount: 2_000,
+    },
     merkle.Leaf {
       index: 2,
       beneficiary: VerificationKey(alice_key),
@@ -765,8 +776,16 @@ fn leaves_a() -> List<merkle.Leaf> {
 
 fn leaves_b() -> List<merkle.Leaf> {
   [
-    merkle.Leaf { index: 0, beneficiary: VerificationKey(bob_key), amount: 2_500 },
-    merkle.Leaf { index: 1, beneficiary: VerificationKey(alice_key), amount: 500 },
+    merkle.Leaf {
+      index: 0,
+      beneficiary: VerificationKey(bob_key),
+      amount: 2_500,
+    },
+    merkle.Leaf {
+      index: 1,
+      beneficiary: VerificationKey(alice_key),
+      amount: 500,
+    },
   ]
 }
 
@@ -883,7 +902,12 @@ fn after_claims(d: ShardDatum, items: List<ClaimItem>) -> ShardDatum {
 // Tests: create campaign
 // ------------------------------------------------------------------------------
 
-fn create_tx(c: CampaignDatum, funded: Int, fee: Int, paused: Bool) -> Transaction {
+fn create_tx(
+  c: CampaignDatum,
+  funded: Int,
+  fee: Int,
+  paused: Bool,
+) -> Transaction {
   Transaction {
     ..placeholder,
     inputs: [
@@ -927,12 +951,19 @@ test create_fails_when_underfunded() fail {
 
 test create_fails_with_a_window_below_the_minimum() fail {
   create(
-    create_tx(CampaignDatum { ..the_campaign(), window: hour - 1 }, 10_000, 200, False),
+    create_tx(
+      CampaignDatum { ..the_campaign(), window: hour - 1 },
+      10_000,
+      200,
+      False,
+    ),
   )
 }
 
 test create_fails_without_the_seed() fail {
-  create(Transaction { ..create_tx(the_campaign(), 10_000, 200, False), inputs: [] })
+  create(
+    Transaction { ..create_tx(the_campaign(), 10_000, 200, False), inputs: [] },
+  )
 }
 
 test create_fails_with_another_id() fail {
@@ -974,7 +1005,11 @@ test create_fails_with_a_deadline_inside_the_first_window() fail {
 fn post_tx(c: CampaignDatum, specs: List<ShardSpec>) -> Transaction {
   let claimable_at = post_hi + c.window
   let allocated = list.foldl(specs, 0, fn(s, acc) { acc + s.total })
-  let next = CampaignDatum { ..c, budget: c.budget - allocated, next_epoch: c.next_epoch + 1 }
+  let next = CampaignDatum {
+    ..c,
+    budget: c.budget - allocated,
+    next_epoch: c.next_epoch + 1,
+  }
   Transaction {
     ..placeholder,
     inputs: [campaign_input(c)],
@@ -1010,7 +1045,11 @@ test post_epoch_with_two_shards() {
 
 test post_fails_without_the_operator() fail {
   let c = the_campaign()
-  post(c, two_specs(), Transaction { ..post_tx(c, two_specs()), extra_signatories: [] })
+  post(
+    c,
+    two_specs(),
+    Transaction { ..post_tx(c, two_specs()), extra_signatories: [] },
+  )
 }
 
 test post_fails_when_paused() fail {
@@ -1018,7 +1057,10 @@ test post_fails_when_paused() fail {
   post(
     c,
     two_specs(),
-    Transaction { ..post_tx(c, two_specs()), reference_inputs: [settings_ref(True)] },
+    Transaction {
+      ..post_tx(c, two_specs()),
+      reference_inputs: [settings_ref(True)],
+    },
   )
 }
 
@@ -1093,7 +1135,11 @@ test post_fails_when_the_budget_is_not_reduced() fail {
 test post_fails_alongside_another_engine_input() fail {
   let c = the_campaign()
   let tx = post_tx(c, two_specs())
-  post(c, two_specs(), Transaction { ..tx, inputs: [shard_input(shard_a(), 3), ..tx.inputs] })
+  post(
+    c,
+    two_specs(),
+    Transaction { ..tx, inputs: [shard_input(shard_a(), 3), ..tx.inputs] },
+  )
 }
 
 test shard_tokens_cannot_be_minted_without_a_campaign() fail {
@@ -1187,7 +1233,11 @@ fn claim_with_lock(d: ShardDatum, lock: VestingDatum, amount: Int) -> Bool {
   let items = [item(leaves_a(), 0)]
   let tx = claim_tx(d, items, d.claimable_at)
   expect [cont, _] = tx.outputs
-  claim(d, items, Transaction { ..tx, outputs: [cont, vesting_output(lock, amount)] })
+  claim(
+    d,
+    items,
+    Transaction { ..tx, outputs: [cont, vesting_output(lock, amount)] },
+  )
 }
 
 test claim_with_lock_helper_accepts_the_exact_lock() {
@@ -1198,25 +1248,41 @@ test claim_with_lock_helper_accepts_the_exact_lock() {
 test claim_fails_paying_another_beneficiary() fail {
   let d = shard_a()
   let lock = lock_of(d, item(leaves_a(), 0))
-  claim_with_lock(d, VestingDatum { ..lock, beneficiary: VerificationKey(bob_key) }, 3_000)
+  claim_with_lock(
+    d,
+    VestingDatum { ..lock, beneficiary: VerificationKey(bob_key) },
+    3_000,
+  )
 }
 
 test claim_fails_with_another_locker() fail {
   let d = shard_a()
   let lock = lock_of(d, item(leaves_a(), 0))
-  claim_with_lock(d, VestingDatum { ..lock, locker: VerificationKey(stranger_key) }, 3_000)
+  claim_with_lock(
+    d,
+    VestingDatum { ..lock, locker: VerificationKey(stranger_key) },
+    3_000,
+  )
 }
 
 test claim_fails_with_a_shorter_schedule() fail {
   let d = shard_a()
   let lock = lock_of(d, item(leaves_a(), 0))
-  claim_with_lock(d, VestingDatum { ..lock, end_time: lock.end_time - 1 }, 3_000)
+  claim_with_lock(
+    d,
+    VestingDatum { ..lock, end_time: lock.end_time - 1 },
+    3_000,
+  )
 }
 
 test claim_fails_with_an_early_recovery_time() fail {
   let d = shard_a()
   let lock = lock_of(d, item(leaves_a(), 0))
-  claim_with_lock(d, VestingDatum { ..lock, recovery_time: lock.end_time + 1 }, 3_000)
+  claim_with_lock(
+    d,
+    VestingDatum { ..lock, recovery_time: lock.end_time + 1 },
+    3_000,
+  )
 }
 
 test claim_fails_with_an_underfunded_lock() fail {
@@ -1234,7 +1300,10 @@ test claim_fails_paying_outside_vesting() fail {
     items,
     Transaction {
       ..tx,
-      outputs: [cont, Output { ..lock, address: address.from_verification_key(alice_key) }],
+      outputs: [
+        cont,
+        Output { ..lock, address: address.from_verification_key(alice_key) },
+      ],
     },
   )
 }
@@ -1245,7 +1314,11 @@ test claim_fails_when_remaining_is_not_reduced() fail {
   let tx = claim_tx(d, items, d.claimable_at)
   expect [_, lock] = tx.outputs
   let wrong = ShardDatum { ..after_claims(d, items), remaining: d.remaining }
-  claim(d, items, Transaction { ..tx, outputs: [shard_output(wrong, 3_000), lock] })
+  claim(
+    d,
+    items,
+    Transaction { ..tx, outputs: [shard_output(wrong, 3_000), lock] },
+  )
 }
 
 test claim_fails_when_the_shard_is_drained() fail {
@@ -1254,7 +1327,11 @@ test claim_fails_when_the_shard_is_drained() fail {
   let tx = claim_tx(d, items, d.claimable_at)
   expect [_, lock] = tx.outputs
   let next = after_claims(d, items)
-  claim(d, items, Transaction { ..tx, outputs: [shard_output(next, 2_999), lock] })
+  claim(
+    d,
+    items,
+    Transaction { ..tx, outputs: [shard_output(next, 2_999), lock] },
+  )
 }
 
 test two_shards_cannot_share_one_vesting_output() fail {
@@ -1265,17 +1342,16 @@ test two_shards_cannot_share_one_vesting_output() fail {
   let items = [item(leaves_a(), 0)]
   let a_next = after_claims(a, items)
   let b_next = after_claims(b, items)
-  let tx =
-    Transaction {
-      ..placeholder,
-      inputs: [shard_input(a, 3), shard_input(b, 4)],
-      outputs: [
-        shard_output(a_next, a_next.remaining),
-        shard_output(b_next, b_next.remaining),
-        vesting_output(lock_of(a, item(leaves_a(), 0)), 3_000),
-      ],
-      validity_range: interval.between(a.claimable_at, a.claimable_at + hour),
-    }
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [shard_input(a, 3), shard_input(b, 4)],
+    outputs: [
+      shard_output(a_next, a_next.remaining),
+      shard_output(b_next, b_next.remaining),
+      vesting_output(lock_of(a, item(leaves_a(), 0)), 3_000),
+    ],
+    validity_range: interval.between(a.claimable_at, a.claimable_at + hour),
+  }
   spend(Shard(a), Claim { cont_ix: 0, claims: items }, oref(3), tx) && spend(
     Shard(b),
     Claim { cont_ix: 1, claims: items },
@@ -1288,7 +1364,13 @@ test two_shards_cannot_share_one_vesting_output() fail {
 // Tests: veto, reclaim
 // ------------------------------------------------------------------------------
 
-fn refund_tx(d: ShardDatum, refund: Int, lo: Int, hi: Int, signer: ByteArray) -> Transaction {
+fn refund_tx(
+  d: ShardDatum,
+  refund: Int,
+  lo: Int,
+  hi: Int,
+  signer: ByteArray,
+) -> Transaction {
   Transaction {
     ..placeholder,
     inputs: [shard_input(d, 3)],
@@ -1346,25 +1428,51 @@ test veto_fails_without_burning_the_shard_token() fail {
 
 test anyone_reclaims_after_the_deadline() {
   let d = after_claims(shard_a(), [item(leaves_a(), 0)])
-  reclaim(d, refund_tx(d, 3_000, d.claim_deadline, d.claim_deadline + hour, stranger_key))
+  reclaim(
+    d,
+    refund_tx(d, 3_000, d.claim_deadline, d.claim_deadline + hour, stranger_key),
+  )
 }
 
 test reclaim_fails_before_the_deadline() fail {
   let d = shard_a()
-  reclaim(d, refund_tx(d, 6_000, d.claim_deadline - 1, d.claim_deadline + hour, stranger_key))
+  reclaim(
+    d,
+    refund_tx(
+      d,
+      6_000,
+      d.claim_deadline - 1,
+      d.claim_deadline + hour,
+      stranger_key,
+    ),
+  )
 }
 
 test reclaim_fails_paying_someone_else() fail {
   let d = shard_a()
-  let tx = refund_tx(d, 6_000, d.claim_deadline, d.claim_deadline + hour, stranger_key)
-  reclaim(d, Transaction { ..tx, outputs: [key_output(stranger_key, reward(6_000))] })
+  let tx = refund_tx(
+    d,
+    6_000,
+    d.claim_deadline,
+    d.claim_deadline + hour,
+    stranger_key,
+  )
+  reclaim(
+    d,
+    Transaction { ..tx, outputs: [key_output(stranger_key, reward(6_000))] },
+  )
 }
 
 // ------------------------------------------------------------------------------
 // Tests: top up, close
 // ------------------------------------------------------------------------------
 
-fn top_up_tx(c: CampaignDatum, amount: Int, fee: Int, signer: ByteArray) -> Transaction {
+fn top_up_tx(
+  c: CampaignDatum,
+  amount: Int,
+  fee: Int,
+  signer: ByteArray,
+) -> Transaction {
   Transaction {
     ..placeholder,
     inputs: [campaign_input(c)],
@@ -1426,9 +1534,11 @@ test close_fails_without_burning_the_nft() fail {
 }
 
 test burn_tokens_refuses_to_mint() fail {
-  mint(BurnTokens, Transaction { ..placeholder, mint: assets.from_asset(own, "x", 1) })
+  mint(
+    BurnTokens,
+    Transaction { ..placeholder, mint: assets.from_asset(own, "x", 1) },
+  )
 }
-
 
 // ------------------------------------------------------------------------------
 // Tests: fee rate cap and rounding
@@ -1480,11 +1590,10 @@ test post_keeps_untracked_reward_funds_locked() {
   let c = the_campaign()
   let tx = post_tx(c, two_specs())
   expect [cont, first, second] = tx.outputs
-  let kept =
-    Output {
-      ..cont,
-      value: reward(1_000 + 2_000) |> assets.add(own, nft_name(c.id), 1),
-    }
+  let kept = Output {
+    ..cont,
+    value: reward(1_000 + 2_000) |> assets.add(own, nft_name(c.id), 1),
+  }
   post(
     c,
     two_specs(),
@@ -1508,13 +1617,12 @@ test post_cannot_skim_ada() fail {
   let c = the_campaign()
   let tx = post_tx(c, two_specs())
   expect [cont, first, second] = tx.outputs
-  let skimmed =
-    Output {
-      ..cont,
-      value: assets.from_lovelace(1_999_999)
-        |> assets.add(test_reward_policy, test_reward_name, 1_000)
-        |> assets.add(own, nft_name(c.id), 1),
-    }
+  let skimmed = Output {
+    ..cont,
+    value: assets.from_lovelace(1_999_999)
+      |> assets.add(test_reward_policy, test_reward_name, 1_000)
+      |> assets.add(own, nft_name(c.id), 1),
+  }
   post(c, two_specs(), Transaction { ..tx, outputs: [skimmed, first, second] })
 }
 
@@ -1523,13 +1631,12 @@ test claim_cannot_skim_ada() fail {
   let items = [item(leaves_a(), 0)]
   let tx = claim_tx(d, items, d.claimable_at)
   expect [cont, lock] = tx.outputs
-  let skimmed =
-    Output {
-      ..cont,
-      value: assets.from_lovelace(1_999_999)
-        |> assets.add(test_reward_policy, test_reward_name, 3_000)
-        |> assets.add(own, shard_token_name(d.campaign), 1),
-    }
+  let skimmed = Output {
+    ..cont,
+    value: assets.from_lovelace(1_999_999)
+      |> assets.add(test_reward_policy, test_reward_name, 3_000)
+      |> assets.add(own, shard_token_name(d.campaign), 1),
+  }
   claim(d, items, Transaction { ..tx, outputs: [skimmed, lock] })
 }
 
@@ -1538,11 +1645,10 @@ test top_up_must_add_the_amount() fail {
   let c = the_campaign()
   let tx = top_up_tx(c, 5_000, 100, owner_key)
   expect [cont, fee] = tx.outputs
-  let short =
-    Output {
-      ..cont,
-      value: reward(14_999) |> assets.add(own, nft_name(c.id), 1),
-    }
+  let short = Output {
+    ..cont,
+    value: reward(14_999) |> assets.add(own, nft_name(c.id), 1),
+  }
   top_up(c, 5_000, Transaction { ..tx, outputs: [short, fee] })
 }
 
@@ -1555,8 +1661,10 @@ test claim_fails_with_other_tokens_in_the_lock() fail {
   let items = [item(leaves_a(), 0)]
   let tx = claim_tx(d, items, d.claimable_at)
   expect [cont, lock] = tx.outputs
-  let stuffed =
-    Output { ..lock, value: lock.value |> assets.add(stranger_key, "junk", 1) }
+  let stuffed = Output {
+    ..lock,
+    value: lock.value |> assets.add(stranger_key, "junk", 1),
+  }
   claim(d, items, Transaction { ..tx, outputs: [cont, stuffed] })
 }
 
@@ -1604,7 +1712,8 @@ fn ada_create_tx(locked: Int, fee: Int) -> Transaction {
     outputs: [
       Output {
         address: address.from_script(own),
-        value: assets.from_lovelace(locked) |> assets.add(own, nft_name(c.id), 1),
+        value: assets.from_lovelace(locked)
+          |> assets.add(own, nft_name(c.id), 1),
         datum: inline(Campaign(c)),
         reference_script: None,
       },
@@ -1698,12 +1807,11 @@ test prop_fee_is_the_capped_rate_rounded_up(
   ),
 ) {
   let (bps, amount) = sample
-  let rate =
-    if bps > max_fee_bps {
-      max_fee_bps
-    } else {
-      bps
-    }
+  let rate = if bps > max_fee_bps {
+    max_fee_bps
+  } else {
+    bps
+  }
   let fee = fee_due(bps, amount)
   and {
     // Never less than the rate asks, and less than one unit more.
@@ -1763,4 +1871,88 @@ test prop_no_leaf_claims_for_more_than_its_amount(
   let honest = item(leaves, position)
   let items = [ClaimItem { ..honest, amount: honest.amount + 1 }]
   claim(d, items, claim_tx(d, items, d.claimable_at))
+}
+
+// ------------------------------------------------------------------------------
+// Tests: script credentials (a smart wallet, a DAO), authorized by withdraw-0
+// ------------------------------------------------------------------------------
+
+const wallet_script =
+  #"5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c5c"
+
+/// The withdrawal that shows `wallet_script` ran and approved.
+fn approved_by_script(tx: Transaction) -> Transaction {
+  Transaction {
+    ..tx,
+    extra_signatories: [],
+    withdrawals: [Pair(Script(wallet_script), 0)],
+  }
+}
+
+test script_operator_posts_by_running() {
+  let c = CampaignDatum { ..the_campaign(), operator: Script(wallet_script) }
+  post(c, two_specs(), approved_by_script(post_tx(c, two_specs())))
+}
+
+test script_operator_cannot_post_without_running() fail {
+  let c = CampaignDatum { ..the_campaign(), operator: Script(wallet_script) }
+  post(
+    c,
+    two_specs(),
+    Transaction { ..post_tx(c, two_specs()), extra_signatories: [operator_key] },
+  )
+}
+
+test script_owner_tops_up_by_running() {
+  let c = CampaignDatum {
+    ..the_campaign(),
+    owner: address.from_script(wallet_script),
+  }
+  top_up(c, 5_000, approved_by_script(top_up_tx(c, 5_000, 100, owner_key)))
+}
+
+test script_owner_closes_by_running() {
+  let c = CampaignDatum {
+    ..the_campaign(),
+    owner: address.from_script(wallet_script),
+  }
+  close(c, approved_by_script(close_tx(c, owner_key)))
+}
+
+/// Settings whose guardian is a script.
+fn settings_guarded_by_script() -> Input {
+  let current: Data = ProtocolSettings {
+    params: EngineParams {
+      paused: False,
+      fee_bps: 200,
+      fee_address: address.from_verification_key(treasury_key),
+      guardian: Script(wallet_script),
+      min_window: hour,
+    },
+  }
+  let datum: Data = SettingsDatum { current, next: None, next_apply: None }
+  Input {
+    ..settings_ref(False),
+    output: Output { ..settings_ref(False).output, datum: InlineDatum(datum) },
+  }
+}
+
+test script_guardian_vetoes_by_running() {
+  let d = shard_a()
+  let tx = refund_tx(d, 6_000, post_hi, d.claimable_at, stranger_key)
+  veto(
+    d,
+    approved_by_script(
+      Transaction { ..tx, reference_inputs: [settings_guarded_by_script()] },
+    ),
+  )
+}
+
+test script_guardian_cannot_veto_without_running() fail {
+  let d = shard_a()
+  let tx = refund_tx(d, 6_000, post_hi, d.claimable_at, guardian_key)
+  veto(
+    d,
+    Transaction { ..tx, reference_inputs: [settings_guarded_by_script()] },
+  )
 }

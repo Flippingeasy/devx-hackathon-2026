@@ -65,9 +65,17 @@ pub fn fold_proof(
       expect bytearray.length(step.hash) == 32
       expect step.sum >= 0
       if step.left {
-        fold_proof(node_hash(step.hash, step.sum, hash, sum), step.sum + sum, rest)
+        fold_proof(
+          node_hash(step.hash, step.sum, hash, sum),
+          step.sum + sum,
+          rest,
+        )
       } else {
-        fold_proof(node_hash(hash, sum, step.hash, step.sum), sum + step.sum, rest)
+        fold_proof(
+          node_hash(hash, sum, step.hash, step.sum),
+          sum + step.sum,
+          rest,
+        )
       }
     }
   }
@@ -82,8 +90,11 @@ pub fn verify(
   amount: Int,
   proof: List<ProofStep>,
 ) -> Bool {
-  let (hash, sum) =
-    fold_proof(leaf_hash(index, beneficiary, amount), amount, proof)
+  let (hash, sum) = fold_proof(
+    leaf_hash(index, beneficiary, amount),
+    amount,
+    proof,
+  )
   hash == root && sum == total
 }
 
@@ -133,12 +144,15 @@ pub fn proof_of(level: List<(ByteArray, Int)>, position: Int) -> List<ProofStep>
     [] -> fail @"empty tree"
     [_] -> []
     _ -> {
-      let sibling = if position % 2 == 0 { position + 1 } else { position - 1 }
-      let step =
-        when list.at(level, sibling) is {
-          Some((hash, sum)) -> [ProofStep { hash, sum, left: position % 2 == 1 }]
-          None -> []
-        }
+      let sibling = if position % 2 == 0 {
+        position + 1
+      } else {
+        position - 1
+      }
+      let step = when list.at(level, sibling) is {
+        Some((hash, sum)) -> [ProofStep { hash, sum, left: position % 2 == 1 }]
+        None -> []
+      }
       list.concat(step, proof_of(next_level(level), position / 2))
     }
   }
@@ -148,11 +162,14 @@ pub fn proof_of(level: List<(ByteArray, Int)>, position: Int) -> List<ProofStep>
 // Tests
 // ------------------------------------------------------------------------------
 
-const alice = VerificationKey(#"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
+const alice =
+  VerificationKey(#"a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1")
 
-const bob = VerificationKey(#"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2")
+const bob =
+  VerificationKey(#"b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2")
 
-const carol = Script(#"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3")
+const carol =
+  Script(#"c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3")
 
 fn sample() -> List<Leaf> {
   [
@@ -169,7 +186,11 @@ fn sample() -> List<Leaf> {
 fn all_verify(leaves: List<Leaf>) -> Bool {
   let level = leaf_level(leaves)
   let (root, total) = root_of(level)
-  let expected_total = list.foldl(leaves, 0, fn(leaf, acc) { acc + leaf.amount })
+  let expected_total = list.foldl(
+    leaves,
+    0,
+    fn(leaf, acc) { acc + leaf.amount },
+  )
   total == expected_total && list.indexed_foldr(
     leaves,
     True,
@@ -220,17 +241,20 @@ test trees_of_every_size_up_to_33_verify() {
   list.all(
     sizes,
     fn(n) {
-      let leaves =
-        list.map(
-          list.range(0, n - 1),
-          fn(i) {
-            Leaf {
-              index: i,
-              beneficiary: if i % 2 == 0 { alice } else { carol },
-              amount: i * 1_000 + 1,
-            }
-          },
-        )
+      let leaves = list.map(
+        list.range(0, n - 1),
+        fn(i) {
+          Leaf {
+            index: i,
+            beneficiary: if i % 2 == 0 {
+              alice
+            } else {
+              carol
+            },
+            amount: i * 1_000 + 1,
+          }
+        },
+      )
       all_verify(leaves)
     },
   )
