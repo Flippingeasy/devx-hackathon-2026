@@ -1,16 +1,24 @@
 # Frontend: a Vite + React app for the incentive campaign engine on preprod.
 # Part of devx-hackathon-2026. Settings live in .env (see .env.example); with
 # none, the app reads preprod through public Koios.
+#
+# The app imports the off-chain library (../off-chain) through its package
+# root, so it needs that package's dist/. `_install` builds it first when it is
+# missing or older than its sources or the blueprint it bundles.
+
+# Build ../off-chain/dist when it is missing or out of date.
+_off-chain:
+    @if [ ! -f ../off-chain/dist/index.js ] || [ -n "$(find ../off-chain/src ../off-chain/scripts ../off-chain/package.json ../blueprint -newer ../off-chain/dist/index.js -type f ! -name 'blueprint.generated.ts' ! -name '*.test.ts' -print -quit 2>/dev/null)" ]; then just -f ../off-chain/Justfile build; fi
 
 # Install dependencies when node_modules is missing or package.json changed.
-_install:
+_install: _off-chain
     @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
 
 # Type-check and build the static site into dist/.
 build: _install
     @npm run --silent build
 
-# Unit tests: datum decoding, Merkle proofs, bitmaps, epoch files, vesting maths.
+# Unit tests: datum decoding, epoch files against the chain, claim batches, vesting maths.
 test: _install
     @npm run --silent test
 

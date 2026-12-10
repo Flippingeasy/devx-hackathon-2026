@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { decodeEngineDatum, type ShardDatum } from "./datum";
-import { feeOn, groupEngineUtxos, shardPhase } from "./engine-state";
+import { groupEngineUtxos, shardPhase } from "./engine-state";
 import {
   campaignCbor,
   CAMPAIGN_ID,
@@ -10,13 +9,14 @@ import {
   REWARD_UNIT,
   SHARD_UNIT,
   shardCbor,
+  shardDatum,
   utxo,
 } from "./testing";
 
 const tx = (n: number) => n.toString(16).padStart(64, "0");
 
 describe("grouping the engine address", () => {
-  it("keeps genuine campaigns and shards, and reconciles them", () => {
+  it("keeps genuine campaigns and shards, and reconciles a token reward", () => {
     const snapshot = groupEngineUtxos(
       [
         utxo(tx(1), 0, { lovelace: 2_000_000n, [NFT_UNIT]: 1n, [REWARD_UNIT]: 700n }, campaignCbor({ budget: 700n })),
@@ -24,7 +24,7 @@ describe("grouping the engine address", () => {
         utxo(
           tx(3),
           1,
-          { lovelace: 2_000_000n, [SHARD_UNIT]: 1n, [REWARD_UNIT]: 300n },
+          { lovelace: 1_500_000n, [SHARD_UNIT]: 1n, [REWARD_UNIT]: 300n },
           shardCbor({ epoch: 1, total: 500n, remaining: 300n, leaves: 9, claimed: "8080" }),
         ),
       ],
@@ -43,8 +43,40 @@ describe("grouping the engine address", () => {
       funded: 2208n,
       owed: 2008n,
       held: 2008n,
+      covered: true,
+      // A token reward: every lovelace in the UTxOs is deposit.
+      deposit: 5_500_000n,
     });
     expect([campaign.claimedLeaves, campaign.totalLeaves]).toEqual([2, 14]);
+  });
+
+  it("counts an ada reward's min-ada as a deposit, apart from the tracked amounts", () => {
+    const ada = { rewardPolicy: "", rewardName: "" };
+    const snapshot = groupEngineUtxos(
+      [
+        utxo(tx(1), 0, { lovelace: 51_200_000n, [NFT_UNIT]: 1n }, campaignCbor({ ...ada, budget: 50_000_000n })),
+        utxo(
+          tx(2),
+          1,
+          { lovelace: 11_300_000n, [SHARD_UNIT]: 1n },
+          shardCbor({ ...ada, total: 10_000_000n, remaining: 10_000_000n }),
+        ),
+      ],
+      ENGINE_HASH,
+    );
+    const { ledger } = snapshot.campaigns[0];
+    expect(ledger.owed).toBe(60_000_000n);
+    expect(ledger.held).toBe(62_500_000n);
+    expect(ledger.covered).toBe(true);
+    expect(ledger.deposit).toBe(2_500_000n);
+  });
+
+  it("flags UTxOs that hold less than their datums track", () => {
+    const snapshot = groupEngineUtxos(
+      [utxo(tx(2), 1, { lovelace: 2_000_000n, [SHARD_UNIT]: 1n, [REWARD_UNIT]: 1000n }, shardCbor())],
+      ENGINE_HASH,
+    );
+    expect(snapshot.campaigns[0].ledger.covered).toBe(false);
   });
 
   it("ignores UTxOs without their engine token, or without an engine datum", () => {
@@ -73,18 +105,11 @@ describe("grouping the engine address", () => {
   });
 });
 
-describe("shard phases and fees", () => {
-  const shard = (decodeEngineDatum(shardCbor({ claimableAt: 1000, claimDeadline: 2000 })) as { datum: ShardDatum })
-    .datum;
-
+describe("shard phases", () => {
   it("moves from the challenge window to open to past the deadline", () => {
+    const shard = shardDatum({ claimableAt: 1000, claimDeadline: 2000 });
     expect(shardPhase(shard, 999)).toBe("challenge");
     expect(shardPhase(shard, 1000)).toBe("open");
     expect(shardPhase(shard, 2000)).toBe("expired");
-  });
-
-  it("rounds the fee down, as the validator does", () => {
-    expect(feeOn(1_000_000n, 50n)).toBe(5_000n);
-    expect(feeOn(199n, 50n)).toBe(0n);
   });
 });

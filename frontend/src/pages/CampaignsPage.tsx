@@ -1,5 +1,6 @@
 import type { BuiltTx } from "@meshsdk/core";
-import { useState } from "react";
+import { depositFee, type EngineParams, MAX_FEE_BPS } from "devx-hackathon-2026-off-chain";
+import { type FormEvent, useState } from "react";
 
 import {
   AddressLink,
@@ -14,26 +15,22 @@ import {
   TxStatus,
   When,
 } from "../components";
-import type { EngineParams } from "../datum";
-import { buildClose, buildReclaim, buildVeto, engineActions } from "../engine";
-import {
-  type CampaignView,
-  loadEngine,
-  loadSettings,
-  shardPhase,
-  type ShardView,
-} from "../engine-state";
-import { assetLabel, formatDuration, isAda } from "../format";
+import { buildClose, buildReclaim, buildTopUp, buildVeto, ENGINE_STATUS, engineActions } from "../engine";
+import { type CampaignView, loadEngine, loadSettings, shardPhase, type ShardView } from "../engine-state";
+import { assetLabel, formatAda, formatAmount, formatDuration, isAda, parseAda, parseWhole } from "../format";
 import { useAsync, useNow } from "../hooks";
-import { addressToBech32, type Credential, sameCredential } from "../plutus";
+import { bech32Of, type Credential, sameCredential } from "../plutus";
 import { useApp } from "../state";
 import { errorMessage, isBusy, signSubmitAwait, type TxPhase } from "../tx";
 
+/** What stops the app reading or building for the deployment, if anything. */
 export function DeploymentNotice() {
   const { deployment } = useApp();
-  if (deployment.engineReady && deployment.problems.length === 0) return null;
+  const configured = deployment.engineReady && deployment.settingsReady;
+  const engineProblem = !ENGINE_STATUS.ready && configured ? ENGINE_STATUS.reason : null;
+  if (deployment.engineReady && deployment.problems.length === 0 && !engineProblem) return null;
   return (
-    <Notice tone={deployment.problems.length ? "bad" : "info"}>
+    <Notice tone={deployment.problems.length || engineProblem ? "bad" : "info"}>
       {deployment.engineReady ? null : (
         <p>
           No engine deployment is configured yet. Once the engine is deployed on preprod, its address, script hash and
@@ -43,20 +40,32 @@ export function DeploymentNotice() {
       {deployment.problems.map((problem) => (
         <p key={problem}>{problem}</p>
       ))}
+      {engineProblem && <p>{engineProblem}</p>}
     </Notice>
   );
 }
 
-function ProtocolCard({ params, pending, now }: { params: EngineParams; pending: { params: EngineParams; applyAfter: number } | null; now: number }) {
-  const feeAddress = addressToBech32(params.feeAddress);
+/** The fee rate the engine charges: the Settings rate, capped at 10%. */
+function feePercent(params: EngineParams): string {
+  return (Math.min(params.feeBps, MAX_FEE_BPS) / 100).toLocaleString(undefined, { maximumFractionDigits: 2 });
+}
+
+function ProtocolCard(props: {
+  params: EngineParams;
+  pending: { params: EngineParams; applyAfter: number } | null;
+  now: number;
+}) {
+  const { params, pending, now } = props;
+  const feeAddress = bech32Of(params.feeAddress);
   return (
     <Card
       title="Protocol settings"
       actions={params.paused ? <Badge tone="warn">Paused</Badge> : <Badge tone="good">Active</Badge>}
     >
       <div className="stats">
-        <Stat label="Deposit fee" hint="Charged on every deposit into a campaign">
-          {(Number(params.feeBps) / 100).toLocaleString(undefined, { maximumFractionDigits: 2 })}%
+        <Stat label="Deposit fee" hint="Charged on every deposit into a campaign, rounded up">
+          {feePercent(params)}%
+          {params.feeBps > MAX_FEE_BPS && <span className="muted small"> (Settings asks more; the engine caps it)</span>}
         </Stat>
         <Stat label="Shortest challenge window">{formatDuration(params.minWindow)}</Stat>
         <Stat label="Guardian" hint="May veto any epoch still in its challenge window">
@@ -65,11 +74,14 @@ function ProtocolCard({ params, pending, now }: { params: EngineParams; pending:
         <Stat label="Fee address">{feeAddress ? <AddressLink address={feeAddress} /> : "–"}</Stat>
       </div>
       {params.paused && (
-        <p className="muted">While paused, no campaign can be created or topped up and no epoch posted. Claims, vetoes and reclaims still work.</p>
+        <p className="muted">
+          While paused, no campaign can be created or topped up and no epoch posted. Claims, vetoes and reclaims still
+          work.
+        </p>
       )}
       {pending && (
         <p className="muted">
-          A change is pending: fee {(Number(pending.params.feeBps) / 100).toFixed(2)}%, shortest window{" "}
+          A change is pending: fee {feePercent(pending.params)}%, shortest window{" "}
           {formatDuration(pending.params.minWindow)}
           {pending.params.paused ? ", paused" : ""}. It can apply <When ms={pending.applyAfter} now={now} />.
         </p>
@@ -94,6 +106,7 @@ function ShardRow(props: {
   const phase = shardPhase(d, now);
   const key = `${shard.utxo.input.txHash}#${shard.utxo.input.outputIndex}`;
   const busy = phases[key] && isBusy(phases[key]);
+  const canBuild = ENGINE_STATUS.ready && engineContext !== null;
   return (
     <>
       <tr>
@@ -118,12 +131,12 @@ function ShardRow(props: {
           {phase === "expired" && <Badge>Deadline passed</Badge>}
         </td>
         <td className="row-actions">
-          {phase === "challenge" && vetoAs && engineActions.veto && engineContext && (
+          {phase === "challenge" && vetoAs && engineActions.veto && canBuild && (
             <button type="button" disabled={busy} onClick={() => act(key, () => buildVeto(engineContext, shard, vetoAs))}>
               Veto
             </button>
           )}
-          {phase === "expired" && d.remaining > 0n && engineActions.reclaim && engineContext && (
+          {phase === "expired" && d.remaining > 0n && engineActions.reclaim && canBuild && (
             <button type="button" disabled={busy} onClick={() => act(key, () => buildReclaim(engineContext, shard))}>
               Return to funder
             </button>
@@ -141,23 +154,71 @@ function ShardRow(props: {
   );
 }
 
+/** Add to a campaign's budget, paying the fee on the amount. */
+function TopUpForm(props: { campaign: CampaignView; params: EngineParams; act: Act; phase: TxPhase | undefined }) {
+  const { campaign, params, act, phase } = props;
+  const { engineContext } = useApp();
+  const [text, setText] = useState("");
+  const asset = { policy: campaign.rewardPolicy, name: campaign.rewardName };
+  const ada = isAda(asset.policy, asset.name);
+  const amount = ada ? parseAda(text) : parseWhole(text);
+  const valid = amount !== null && amount > 0n;
+  const busy = phase !== undefined && isBusy(phase);
+
+  const submit = (event: FormEvent) => {
+    event.preventDefault();
+    if (!valid || !engineContext) return;
+    act(`topup:${campaign.id}`, () => buildTopUp(engineContext, campaign, amount));
+  };
+
+  return (
+    <form className="inline-form" onSubmit={submit}>
+      <input
+        type="text"
+        inputMode="decimal"
+        placeholder={ada ? "Amount in ADA" : "Amount"}
+        aria-label="Top-up amount"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+      />
+      <button type="submit" disabled={!valid || params.paused || busy}>
+        Top up
+      </button>
+      <span className="muted small">
+        {params.paused
+          ? "Paused: no top-ups."
+          : valid
+            ? `Fee ${formatAmount(depositFee(amount, params), asset.policy, asset.name)}, paid on top.`
+            : text.trim()
+              ? ada
+                ? "Enter ADA, up to six decimals."
+                : "Enter whole units."
+              : ""}
+      </span>
+    </form>
+  );
+}
+
 function CampaignCard(props: {
   campaign: CampaignView;
   now: number;
-  guardian: Credential | null;
+  params: EngineParams | null;
   act: Act;
   phases: Record<string, TxPhase>;
 }) {
-  const { campaign, now, guardian, act, phases } = props;
+  const { campaign, now, params, act, phases } = props;
   const { wallet, engineContext } = useApp();
+  const [toppingUp, setToppingUp] = useState(false);
   const d = campaign.datum;
-  const owner = addressToBech32(campaign.owner);
+  const owner = bech32Of(campaign.owner);
   const asset = { policy: campaign.rewardPolicy, name: campaign.rewardName };
   const l = campaign.ledger;
-  const solvent = l.held >= l.owed;
+  const guardian: Credential | null = params?.guardian ?? null;
   const isOwner = wallet?.credentials.some((c) => sameCredential(c, campaign.owner.payment)) ?? false;
   const isGuardian = guardian !== null && (wallet?.credentials.some((c) => sameCredential(c, guardian)) ?? false);
+  const canBuild = ENGINE_STATUS.ready && engineContext !== null;
   const closeKey = `close:${campaign.id}`;
+  const topUpKey = `topup:${campaign.id}`;
 
   return (
     <Card
@@ -172,7 +233,12 @@ function CampaignCard(props: {
           <Badge tone="info">{assetLabel(asset.policy, asset.name)}</Badge>
           {d ? <Badge tone="good">Open</Badge> : <Badge>Closed</Badge>}
           {isOwner && <Badge tone="info">You fund this</Badge>}
-          {d && isOwner && engineActions.close && engineContext && (
+          {d && isOwner && engineActions.topUp && canBuild && params && (
+            <button type="button" onClick={() => setToppingUp((open) => !open)}>
+              {toppingUp ? "Cancel top-up" : "Top up"}
+            </button>
+          )}
+          {d && isOwner && engineActions.close && canBuild && (
             <button
               type="button"
               disabled={phases[closeKey] && isBusy(phases[closeKey])}
@@ -184,6 +250,10 @@ function CampaignCard(props: {
         </>
       }
     >
+      {toppingUp && d && params && (
+        <TopUpForm campaign={campaign} params={params} act={act} phase={phases[topUpKey]} />
+      )}
+      {phases[topUpKey] && <TxStatus phase={phases[topUpKey]} />}
       {phases[closeKey] && <TxStatus phase={phases[closeKey]} />}
       <div className="stats">
         <Stat label="Reward asset">
@@ -205,7 +275,9 @@ function CampaignCard(props: {
           <When ms={campaign.claimDeadline} now={now} />
         </Stat>
         <Stat label="Next epoch">{d ? d.nextEpoch : "–"}</Stat>
-        <Stat label="Funder">{owner ? <AddressLink address={owner} /> : <CredentialText credential={campaign.owner.payment} />}</Stat>
+        <Stat label="Funder">
+          {owner ? <AddressLink address={owner} /> : <CredentialText credential={campaign.owner.payment} />}
+        </Stat>
         {d && (
           <Stat label="Operator">
             <CredentialText credential={d.operator} />
@@ -224,12 +296,18 @@ function CampaignCard(props: {
         <Stat label="Claimed into vesting">
           <Amount value={l.claimed} policy={asset.policy} name={asset.name} />
         </Stat>
-        <Stat label="Remaining" hint="Unclaimed in epochs plus unallocated budget">
-          <Amount value={l.owed} policy={asset.policy} name={asset.name} />
+        <Stat
+          label="Remaining"
+          hint="Unclaimed in epochs plus unallocated budget, as the datums track it, against what the UTxOs hold"
+        >
+          <Amount value={l.owed} policy={asset.policy} name={asset.name} />{" "}
+          {l.covered ? <Badge tone="good">held</Badge> : <Badge tone="bad">short</Badge>}
         </Stat>
-        <Stat label="Held on chain" hint="What the campaign and shard UTxOs hold, against what their datums track">
-          <Amount value={l.held} policy={asset.policy} name={asset.name} />{" "}
-          {solvent ? <Badge tone="good">covers</Badge> : <Badge tone="bad">short</Badge>}
+        <Stat
+          label="Min-ada deposits"
+          hint="Ada locked with the campaign and its epochs to meet the ledger's minimum; it returns to the funder at close, veto or reclaim"
+        >
+          {formatAda(l.deposit)} ADA
         </Stat>
         <Stat label="Leaves claimed">
           {campaign.claimedLeaves} / {campaign.totalLeaves}
@@ -300,7 +378,7 @@ export function CampaignsPage() {
   };
 
   const snapshot = engine.data;
-  const params = settings.data?.state.current ?? null;
+  const params = settings.data?.state.params ?? null;
 
   return (
     <div className="page">
@@ -320,7 +398,7 @@ export function CampaignsPage() {
         ) : settings.error ? (
           <Notice tone="bad">Could not read the protocol settings: {settings.error}</Notice>
         ) : settings.data ? (
-          <ProtocolCard params={settings.data.state.current} pending={settings.data.state.pending} now={now} />
+          <ProtocolCard params={settings.data.state.params} pending={settings.data.state.pending} now={now} />
         ) : (
           <Notice tone="warn">The Settings UTxO was not found at its address.</Notice>
         ))}
@@ -337,20 +415,13 @@ export function CampaignsPage() {
             </Card>
           )}
           {snapshot?.campaigns.map((campaign) => (
-            <CampaignCard
-              key={campaign.id}
-              campaign={campaign}
-              now={now}
-              guardian={params?.guardian ?? null}
-              act={act}
-              phases={phases}
-            />
+            <CampaignCard key={campaign.id} campaign={campaign} now={now} params={params} act={act} phases={phases} />
           ))}
           {snapshot && snapshot.ignored > 0 && (
             <p className="muted small">
               {snapshot.ignored} other UTxO{snapshot.ignored === 1 ? "" : "s"} at the engine address{" "}
-              {snapshot.ignored === 1 ? "is" : "are"} not a genuine campaign or epoch and {snapshot.ignored === 1 ? "is" : "are"}{" "}
-              not shown.
+              {snapshot.ignored === 1 ? "is" : "are"} not a genuine campaign or epoch and{" "}
+              {snapshot.ignored === 1 ? "is" : "are"} not shown.
             </p>
           )}
         </>

@@ -1,22 +1,35 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
 
+import { claimInBatches, type ClaimOutcome, type ClaimProgress } from "../claim-flow";
 import {
+  batchCount,
   checkShard,
-  claimRequest,
   indexShards,
   type LeafRow,
   leafRows,
   type LeafStatus,
   type ShardCheck,
 } from "../claims";
-import { Amount, Badge, Card, Hash, Loading, Notice, type Tone, TxStatus, useBeneficiary, When } from "../components";
-import { buildClaim, engineActions } from "../engine";
+import {
+  Amount,
+  Badge,
+  Card,
+  Hash,
+  Loading,
+  Notice,
+  type Tone,
+  TxLink,
+  TxStatus,
+  useBeneficiary,
+  When,
+} from "../components";
+import { ENGINE_STATUS, engineActions, MAX_CLAIMS_PER_TX } from "../engine";
 import { loadEngine } from "../engine-state";
 import { type EpochFile, type EpochShard, fetchEpochFile, listEpochFiles, readEpochFile } from "../epochs";
 import { formatAmount } from "../format";
 import { useAsync, useNow } from "../hooks";
 import { useApp } from "../state";
-import { errorMessage, isBusy, signSubmitAwait, type TxPhase } from "../tx";
+import { errorMessage } from "../tx";
 import { DeploymentNotice } from "./CampaignsPage";
 
 type Loaded = { source: string; file?: EpochFile; error?: string };
@@ -78,7 +91,9 @@ export function ClaimPage() {
   const [files, setFiles] = useState<Loaded[]>([]);
   const [url, setUrl] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [phase, setPhase] = useState<TxPhase>({ step: "idle" });
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState<ClaimProgress | null>(null);
+  const [outcome, setOutcome] = useState<ClaimOutcome | null>(null);
 
   const addLoaded = useCallback((loaded: Loaded) => {
     setFiles((all) => [...all.filter((f) => f.source !== loaded.source), loaded]);
@@ -124,7 +139,7 @@ export function ClaimPage() {
   );
   const claimable = rows.filter((r) => r.status === "claimable");
   const chosen = claimable.filter((r) => selected.has(r.key));
-  const busy = isBusy(phase);
+  const transactions = batchCount(chosen, MAX_CLAIMS_PER_TX);
 
   const submitUrl = (event: FormEvent) => {
     event.preventDefault();
@@ -150,17 +165,17 @@ export function ClaimPage() {
       return next;
     });
 
+  // One transaction per batch, signed in turn; each re-reads the chain first.
   const claim = async () => {
-    if (!engineContext || !wallet) return;
-    setPhase({ step: "building" });
-    try {
-      const built = await buildClaim(engineContext, claimRequest(chosen));
-      await signSubmitAwait(built, wallet.api, setPhase);
-      setSelected(new Set());
-      app.refresh();
-    } catch (error) {
-      setPhase({ step: "failed", message: errorMessage(error) });
-    }
+    if (!engineContext || chosen.length === 0) return;
+    setBusy(true);
+    setOutcome(null);
+    const result = await claimInBatches(engineContext, chosen, setProgress);
+    setOutcome(result);
+    if (!result.error) setSelected(new Set());
+    setBusy(false);
+    setProgress(null);
+    app.refresh();
   };
 
   // Totals of the rows by asset, for the summary line.
@@ -319,17 +334,43 @@ export function ClaimPage() {
               <button
                 type="button"
                 className="primary"
-                disabled={!engineActions.claim || !wallet || chosen.length === 0 || busy}
+                disabled={!engineActions.claim || !ENGINE_STATUS.ready || !engineContext || chosen.length === 0 || busy}
                 onClick={() => void claim()}
               >
                 Claim {chosen.length > 0 ? `${chosen.length} leaf${chosen.length === 1 ? "" : "s"}` : "selected"}
               </button>
               {!wallet && <span className="muted small">Connect a wallet to pay the fees and sign.</span>}
-              {wallet && !engineActions.claim && (
-                <span className="muted small">Claiming is not available in this version of the app yet.</span>
+              {wallet && transactions > 1 && !busy && (
+                <span className="muted small">
+                  One transaction holds at most {MAX_CLAIMS_PER_TX} leaves of one shard, so this takes {transactions}{" "}
+                  transactions, each signed in your wallet.
+                </span>
               )}
             </div>
-            <TxStatus phase={phase} />
+            {progress && (
+              <div className="tx-status">
+                <p>
+                  Transaction {progress.batch} of {progress.batches}: {progress.claimed} of {progress.total} leaves
+                  claimed so far.
+                </p>
+                {progress.note ? <p className="muted">{progress.note}</p> : <TxStatus phase={progress.phase} />}
+              </div>
+            )}
+            {outcome && (
+              <div className={`tx-status ${outcome.error ? "bad" : "good"}`}>
+                {outcome.error && <p>{outcome.error}</p>}
+                <p className={outcome.error ? "muted" : undefined}>
+                  {outcome.claimed === 0
+                    ? "Nothing was claimed."
+                    : `Claimed ${outcome.claimed} leaf${outcome.claimed === 1 ? "" : "s"} into vesting.`}{" "}
+                  {outcome.hashes.map((hash) => (
+                    <span key={hash}>
+                      <TxLink hash={hash} />{" "}
+                    </span>
+                  ))}
+                </p>
+              </div>
+            )}
           </>
         )}
       </Card>

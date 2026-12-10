@@ -46,13 +46,14 @@ export function errorMessage(error: unknown): string {
 
 /**
  * Sign with the wallet, submit through the builder's provider, and wait until
- * the transaction is in a block. `onPhase` hears every step.
+ * the transaction is in a block. `onPhase` hears every step. Says whether the
+ * transaction was seen in a block in time.
  */
 export async function signSubmitAwait(
   built: BuiltTx,
   wallet: BrowserWallet,
   onPhase: (phase: TxPhase) => void,
-): Promise<void> {
+): Promise<"confirmed" | "unconfirmed"> {
   onPhase({ step: "signing" });
   await built.sign({ signers: [wallet] });
   onPhase({ step: "submitting" });
@@ -62,7 +63,9 @@ export async function signSubmitAwait(
   try {
     await built.awaitInclusion({ timeoutMs: 300_000, pollMs: 5_000 });
     onPhase({ step: "confirmed", hash });
+    return "confirmed";
   } catch {
     onPhase({ step: "unconfirmed", hash });
+    return "unconfirmed";
   }
 }

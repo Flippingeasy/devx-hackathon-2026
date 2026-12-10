@@ -1,10 +1,16 @@
-// Fixtures for the unit tests: engine datums encoded the way the validator
-// expects them, and UTxOs holding them. Only the tests import this file.
+// Fixtures for the unit tests: engine datums encoded with the off-chain
+// library's own encoders, as its builders write them, and UTxOs holding them.
+// Only the tests import this file.
 
-import { addressToData, credentialToData } from "@contracts-library/meshjs";
-import { mConStr0, mConStr1, serializeData, type UTxO } from "@meshsdk/core";
-
-import type { Credential } from "./plutus";
+import type { UTxO } from "@meshsdk/core";
+import {
+  addressFromBech32,
+  type CampaignDatum,
+  emptyBitmap,
+  engineDatumToData,
+  type ShardDatum,
+  toCbor,
+} from "devx-hackathon-2026-off-chain";
 
 export const OWNER =
   "addr_test1qz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3jcu5d8ps7zex2k2xt3uqxgjqnnj83ws8lhrn648jjxtwq2ytjqp";
@@ -16,76 +22,56 @@ export const CAMPAIGN_ID = "c1".repeat(28);
 export const TOKEN_POLICY = "ab".repeat(28);
 export const TOKEN_NAME = "4d494e"; // "MIN"
 
-export type CampaignFields = {
-  id?: string;
-  operator?: Credential;
-  budget?: bigint;
-  window?: number;
-  vestDuration?: number;
-  recoveryGrace?: number;
-  claimDeadline?: number;
-  nextEpoch?: number;
-};
+const DAY = 86_400_000;
 
-export function campaignCbor(f: CampaignFields = {}): string {
-  return serializeData(
-    mConStr0([
-      mConStr0([
-        f.id ?? CAMPAIGN_ID,
-        addressToData(OWNER),
-        credentialToData(f.operator ?? { kind: "key", hash: OWNER_KEY }),
-        TOKEN_POLICY,
-        TOKEN_NAME,
-        f.budget ?? 1_000_000n,
-        f.window ?? 3_600_000,
-        f.vestDuration ?? 30 * 86_400_000,
-        f.recoveryGrace ?? 30 * 86_400_000,
-        f.claimDeadline ?? 2_000_000_000_000,
-        f.nextEpoch ?? 1,
-      ]),
-    ]),
-  );
+export function campaignDatum(f: Partial<CampaignDatum> = {}): CampaignDatum {
+  return {
+    id: CAMPAIGN_ID,
+    owner: addressFromBech32(OWNER),
+    operator: { kind: "key", hash: OWNER_KEY },
+    rewardPolicy: TOKEN_POLICY,
+    rewardName: TOKEN_NAME,
+    budget: 1_000_000n,
+    window: 3_600_000,
+    vestDuration: 30 * DAY,
+    recoveryGrace: 30 * DAY,
+    claimDeadline: 2_000_000_000_000,
+    nextEpoch: 1,
+    ...f,
+  };
 }
 
-export type ShardFields = {
-  campaign?: string;
-  epoch?: number;
-  shard?: number;
-  root?: string;
-  total?: bigint;
-  remaining?: bigint;
-  leaves?: number;
-  claimed?: string;
-  claimableAt?: number;
-  claimDeadline?: number;
-};
-
-export function shardCbor(f: ShardFields = {}): string {
+export function shardDatum(f: Partial<ShardDatum> = {}): ShardDatum {
   const claimableAt = f.claimableAt ?? 1_800_000_000_000;
-  const vestEnd = claimableAt + 30 * 86_400_000;
   const leaves = f.leaves ?? 5;
-  return serializeData(
-    mConStr1([
-      mConStr0([
-        f.campaign ?? CAMPAIGN_ID,
-        f.epoch ?? 0,
-        f.shard ?? 0,
-        f.root ?? "00".repeat(32),
-        f.total ?? 1008n,
-        f.remaining ?? f.total ?? 1008n,
-        leaves,
-        f.claimed ?? "00".repeat(Math.ceil(leaves / 8)),
-        claimableAt,
-        f.claimDeadline ?? 2_000_000_000_000,
-        addressToData(OWNER),
-        TOKEN_POLICY,
-        TOKEN_NAME,
-        claimableAt,
-        vestEnd,
-        vestEnd + 30 * 86_400_000,
-      ]),
-    ]),
-  );
+  const vestEnd = claimableAt + 30 * DAY;
+  return {
+    campaign: CAMPAIGN_ID,
+    epoch: 0,
+    shard: 0,
+    root: "00".repeat(32),
+    total: 1008n,
+    remaining: f.total ?? 1008n,
+    leaves,
+    claimed: emptyBitmap(leaves),
+    claimableAt,
+    claimDeadline: 2_000_000_000_000,
+    owner: addressFromBech32(OWNER),
+    rewardPolicy: TOKEN_POLICY,
+    rewardName: TOKEN_NAME,
+    vestStart: claimableAt,
+    vestEnd,
+    recoveryTime: vestEnd + 30 * DAY,
+    ...f,
+  };
+}
+
+export function campaignCbor(f: Partial<CampaignDatum> = {}): string {
+  return toCbor(engineDatumToData({ type: "Campaign", campaign: campaignDatum(f) }));
+}
+
+export function shardCbor(f: Partial<ShardDatum> = {}): string {
+  return toCbor(engineDatumToData({ type: "Shard", shard: shardDatum(f) }));
 }
 
 export function utxo(

@@ -1,22 +1,27 @@
 // The preprod deployment the app talks to, read from ./deployment.json: the
-// engine's address and script hash, and the Settings instance it reads (the
-// settings NFT and the address of the UTxO holding it, as `SettingsRef` in
-// off-chain/src/contract.ts).
+// engine's address and script hash, the output holding the engine script as a
+// reference script (optional), and the Settings instance the engine reads (the
+// settings NFT and the address of the UTxO holding it, the off-chain library's
+// `SettingsRef`).
 
 import { deserializeAddress } from "@meshsdk/core";
+import type { OutRef, SettingsRef } from "devx-hackathon-2026-off-chain";
 
 import raw from "./deployment.json";
 
-export type SettingsRef = {
-  policyId: string;
-  /** Hex token name of the settings NFT. */
-  tokenName: string;
-  address: string;
-};
+export type { SettingsRef };
 
 export type Deployment = {
   network: "preprod";
-  engine: { address: string; scriptHash: string };
+  engine: {
+    address: string;
+    scriptHash: string;
+    /**
+     * An output holding the engine script as its reference script. Without
+     * one, every transaction carries the script, and a claim fits fewer leaves.
+     */
+    referenceScript: OutRef | null;
+  };
   settings: SettingsRef;
 };
 
@@ -31,6 +36,7 @@ export type DeploymentStatus = {
 };
 
 const HASH = /^[0-9a-f]{56}$/;
+const TX_HASH = /^[0-9a-f]{64}$/;
 const TOKEN_NAME = /^([0-9a-f]{2}){0,32}$/;
 
 function text(value: unknown): string {
@@ -43,6 +49,19 @@ function scriptHashOf(address: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** `{ txHash, outputIndex }`, or null when absent; a problem when malformed. */
+function outRef(value: unknown, problems: string[]): OutRef | null {
+  if (value === undefined || value === null) return null;
+  const ref = (typeof value === "object" ? value : {}) as Record<string, unknown>;
+  const txHash = text(ref.txHash).toLowerCase();
+  const { outputIndex } = ref;
+  if (!TX_HASH.test(txHash) || typeof outputIndex !== "number" || !Number.isInteger(outputIndex) || outputIndex < 0) {
+    problems.push("The engine reference script must be { txHash: 32 bytes of hex, outputIndex: a whole number }.");
+    return null;
+  }
+  return { txHash, outputIndex };
 }
 
 export function checkDeployment(input: unknown): DeploymentStatus {
@@ -68,6 +87,7 @@ export function checkDeployment(input: unknown): DeploymentStatus {
   } else if (engineHash && !HASH.test(engineHash)) {
     problems.push("The engine script hash must be 28 bytes of hex.");
   }
+  const referenceScript = outRef(json.engine?.referenceScript, problems);
 
   const settings: SettingsRef = {
     policyId: text(json.settings?.policyId).toLowerCase(),
@@ -85,7 +105,7 @@ export function checkDeployment(input: unknown): DeploymentStatus {
   return {
     deployment: {
       network: "preprod",
-      engine: { address: engineAddress, scriptHash: engineHash },
+      engine: { address: engineAddress, scriptHash: engineHash, referenceScript },
       settings,
     },
     engineReady,
@@ -95,3 +115,7 @@ export function checkDeployment(input: unknown): DeploymentStatus {
 }
 
 export const DEPLOYMENT: DeploymentStatus = checkDeployment(raw);
+
+// The app reads the deployment once, at start. When deployment.json changes
+// while the dev server runs, reload the page rather than patch it in place.
+if (import.meta.hot) import.meta.hot.accept(() => window.location.reload());

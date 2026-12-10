@@ -1,0 +1,77 @@
+{
+  "campaign": "854a52252bf5ecbdcf425e997ac00401ab03b0f4b3a74910742a19fd",
+  "epoch": 0,
+  "total": "100000000",
+  "shards": [
+    {
+      "shard": 0,
+      "root": "896b29eb6d23fcb9877d39cb60e5a87bb9d48effc897e0e67652d4d7ad6fe32d",
+      "total": "100000000",
+      "leaves": [
+        {
+          "index": 0,
+          "beneficiary": {
+            "kind": "key",
+            "hash": "48742628bad128e6072c9b6ca5dc5d6385df5fdd72b7558ee8c8f8f1"
+          },
+          "address": "addr_test1qpy8gf3ghtgj3es89jdkefwut43cth6lm4etw4vwary03u2qfnmqfcvm9xp0ddap0kajvd00qsz9cyw6rxj4qj40xncqes4f69",
+          "amount": "20000000",
+          "proof": [
+            {
+              "hash": "d9738116b17e6b303986705d858619a7d08304924ffe3068cbff69dc2b284b1d",
+              "sum": "30000000",
+              "left": false
+            },
+            {
+              "hash": "69e4100d7ac8fcfe61409edd2358b9a3589e22ae6fab9b5ad40290fdd8eaa730",
+              "sum": "50000000",
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 1,
+          "beneficiary": {
+            "kind": "key",
+            "hash": "523fa07fb1a6c7959a351d642ebd3782f0a21a00986939623c57d2ff"
+          },
+          "address": "addr_test1qpfrlgrlkxnv09v6x5wkgt4ax7p0pgs6qzvxjwtz83ta9lm0mcste63egp2g6l8hlfy6mhjhu52sxgpn7w442yfrefzsxy2d5c",
+          "amount": "30000000",
+          "proof": [
+            {
+              "hash": "6480d00ad635e0cb9bcdacbcfc042a513038b28c4d603f08b135c9dbe26a736f",
+              "sum": "20000000",
+              "left": true
+            },
+            {
+              "hash": "69e4100d7ac8fcfe61409edd2358b9a3589e22ae6fab9b5ad40290fdd8eaa730",
+              "sum": "50000000",
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "beneficiary": {
+            "kind": "key",
+            "hash": "ab150266f8bb8ca5ffafc658e41f764c74d3c5c83681cfc87f891c56"
+          },
+          "address": "addr_test1qz432qnxlzacef0l4lr93eqlwex8f579eqmgrn7g07y3c4jjcc7243m045hfl653tvtmtuxkvgp77a8tv88v2yauegsq5gknp4",
+          "amount": "50000000",
+          "proof": [
+            {
+              "hash": "e2a011ad05b92d41a15e54cef666e9a7f730d92d3d6adaee06632f9ec616ec4b",
+              "sum": "50000000",
+              "left": true
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "period": {
+    "start": 1796931859000,
+    "end": 1796931934000
+  },
+  "balanceDays": "8.680"
+}

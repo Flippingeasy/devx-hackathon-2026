@@ -1,13 +1,30 @@
 // Strict readers for Plutus data as Mesh's `deserializeDatum` returns it:
-// `{ constructor, fields }`, `{ int }`, `{ bytes }`, `{ list }`, `{ map }`,
-// with ints and constructor indices as bigint. Anyone can lock a UTxO with any
-// datum at a script address, so every reader checks the shape it expects and
-// throws a DatumError otherwise.
+// `{ constructor, fields }`, `{ int }`, `{ bytes }`, `{ list }`, with ints and
+// constructor indices as bigint. The off-chain library decodes the engine's own
+// datums; these read the ContractsLibrary vesting datum (see ./datum.ts),
+// which no library decodes. Anyone can lock a UTxO with any datum at a script
+// address, so every reader checks the shape it expects.
 
-import type { Credential } from "@contracts-library/meshjs";
-import { serializeAddressObj } from "@meshsdk/core";
+import {
+  addressToBech32,
+  type Credential,
+  type PlutusAddress,
+  sameCredential,
+} from "devx-hackathon-2026-off-chain";
 
-export type { Credential };
+import { NETWORK_ID } from "./chain";
+
+export type { Credential, PlutusAddress };
+export { sameCredential };
+
+/** An address from a datum as preprod bech32, or null when it has no such form. */
+export function bech32Of(address: PlutusAddress): string | null {
+  try {
+    return addressToBech32(address, NETWORK_ID);
+  } catch {
+    return null;
+  }
+}
 
 export type PlutusJson = {
   constructor?: unknown;
@@ -83,25 +100,6 @@ export function list(value: PlutusJson | undefined, what: string): PlutusJson[] 
   return value.list;
 }
 
-/** `False` is constructor 0 and `True` constructor 1, both without fields. */
-export function bool(value: PlutusJson | undefined, what: string): boolean {
-  const { index } = constr(value, what, 0);
-  if (index !== 0 && index !== 1) throw new DatumError(`${what}: expected a Bool`);
-  return index === 1;
-}
-
-/** `Option`: `Some(x)` is constructor 0 with one field, `None` constructor 1. */
-export function option<T>(
-  value: PlutusJson | undefined,
-  what: string,
-  read: (inner: PlutusJson | undefined, what: string) => T,
-): T | null {
-  const { index, fields } = constr(value, what);
-  if (index === 1 && fields.length === 0) return null;
-  if (index === 0 && fields.length === 1) return read(fields[0], what);
-  throw new DatumError(`${what}: expected an Option`);
-}
-
 /** `VerificationKey(hash)` is constructor 0, `Script(hash)` constructor 1. */
 export function credential(value: PlutusJson | undefined, what: string): Credential {
   const { index, fields } = constr(value, what, 1);
@@ -109,52 +107,4 @@ export function credential(value: PlutusJson | undefined, what: string): Credent
   if (index === 0) return { kind: "key", hash };
   if (index === 1) return { kind: "script", hash };
   throw new DatumError(`${what}: expected a credential`);
-}
-
-export type StakeCredential =
-  | { kind: "inline"; credential: Credential }
-  | { kind: "pointer"; slot: bigint; txIndex: bigint; certIndex: bigint };
-
-/** A Plutus `Address`, with the data it came from to render it as bech32. */
-export type PlutusAddress = {
-  payment: Credential;
-  stake: StakeCredential | null;
-  data: PlutusJson;
-};
-
-export function address(value: PlutusJson | undefined, what: string): PlutusAddress {
-  const [payment, stake] = record(value, what, 2);
-  return {
-    payment: credential(payment, `${what}.payment`),
-    stake: option(stake, `${what}.stake`, (inner, at) => {
-      const { index, fields } = constr(inner, at);
-      if (index === 0 && fields.length === 1) {
-        return { kind: "inline", credential: credential(fields[0], at) } as const;
-      }
-      if (index === 1 && fields.length === 3) {
-        return {
-          kind: "pointer",
-          slot: int(fields[0], at),
-          txIndex: int(fields[1], at),
-          certIndex: int(fields[2], at),
-        } as const;
-      }
-      throw new DatumError(`${at}: expected a stake credential`);
-    }),
-    data: value as PlutusJson,
-  };
-}
-
-/** The address as bech32 on a test network, or null when it has no bech32 form here. */
-export function addressToBech32(address: PlutusAddress, networkId = 0): string | null {
-  if (address.stake?.kind === "pointer") return null;
-  try {
-    return serializeAddressObj(address.data as never, networkId);
-  } catch {
-    return null;
-  }
-}
-
-export function sameCredential(a: Credential, b: Credential): boolean {
-  return a.kind === b.kind && a.hash.toLowerCase() === b.hash.toLowerCase();
 }

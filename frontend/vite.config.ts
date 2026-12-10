@@ -3,11 +3,30 @@ import { existsSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 import react from "@vitejs/plugin-react";
-import { defineConfig, loadEnv, type Plugin, type ProxyOptions } from "vite";
+import { defineConfig, loadEnv, type Plugin, type ProxyOptions, searchForWorkspaceRoot } from "vite";
 import { nodePolyfills } from "vite-plugin-node-polyfills";
 
 const PREPROD_KOIOS = "https://preprod.koios.rest";
 const EPOCHS_DIR = fileURLToPath(new URL("./public/epochs", import.meta.url));
+/** The off-chain library's build, which the app imports through a file: link. */
+const OFF_CHAIN_DIST = fileURLToPath(new URL("../off-chain/dist", import.meta.url));
+
+/**
+ * Packages the app and the linked off-chain library both import. Each resolves
+ * from the app's node_modules, so the bundle holds one copy of each rather than
+ * a second from ../off-chain/node_modules. @meshsdk/common and
+ * @meshsdk/core-cst are left out on purpose: @meshsdk/core 2.0.1 itself
+ * depends on @meshsdk/provider 1.9.2, which keeps its own 1.9.2 copies of those
+ * two, and forcing it onto 2.0.1 would run the provider against code it was
+ * not released with.
+ */
+const SHARED_PACKAGES = [
+  "@meshsdk/core",
+  "@meshsdk/transaction",
+  "@meshsdk/wallet",
+  "@meshsdk/provider",
+  "@contracts-library/meshjs",
+];
 
 /**
  * Public Koios sends no CORS headers on its responses, so the browser reaches
@@ -89,7 +108,16 @@ export default defineConfig(({ mode }) => {
       nodePolyfills({ globals: { Buffer: true, global: true, process: true } }),
       epochIndex(),
     ],
-    server: { host: "0.0.0.0", port: 5173, strictPort: true, allowedHosts, proxy },
+    resolve: { dedupe: SHARED_PACKAGES },
+    server: {
+      host: "0.0.0.0",
+      port: 5173,
+      strictPort: true,
+      allowedHosts,
+      proxy,
+      // The linked off-chain build sits outside this folder; serve it too.
+      fs: { allow: [searchForWorkspaceRoot(process.cwd()), OFF_CHAIN_DIST] },
+    },
     preview: { host: "0.0.0.0", port: 4173, strictPort: true, allowedHosts, proxy },
     build: {
       target: "es2022",

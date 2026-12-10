@@ -1,3 +1,4 @@
+import { depositFee, MAX_FEE_BPS } from "devx-hackathon-2026-off-chain";
 import { type FormEvent, useState } from "react";
 
 import {
@@ -10,8 +11,8 @@ import {
   Stat,
   TxStatus,
 } from "../components";
-import { buildCreateCampaign, type CreateCampaignRequest, engineActions } from "../engine";
-import { feeOn, loadSettings } from "../engine-state";
+import { buildCreateCampaign, type CreateCampaignRequest, ENGINE_STATUS, engineActions } from "../engine";
+import { loadSettings } from "../engine-state";
 import {
   assetLabel,
   formatAmount,
@@ -64,7 +65,7 @@ export function CreatePage() {
     [provider, deployment, version],
   );
   const balance = useAsync(async () => (wallet ? wallet.api.getBalance() : []), [wallet, version]);
-  const params = settings.data?.state.current ?? null;
+  const params = settings.data?.state.params ?? null;
   const tokens = (balance.data ?? []).filter((a) => a.unit !== "lovelace");
 
   // The reward asset, from the choice made.
@@ -119,7 +120,7 @@ export function CreatePage() {
     operatorError = "A key or script hash is 28 bytes of hex.";
   }
 
-  const fee = params && budget !== null && budget > 0n ? feeOn(budget, params.feeBps) : null;
+  const fee = params && budget !== null && budget > 0n ? depositFee(budget, params) : null;
 
   const request: CreateCampaignRequest | null =
     wallet &&
@@ -147,8 +148,7 @@ export function CreatePage() {
       : null;
 
   const busy = isBusy(phase);
-  const ready =
-    engineActions.createCampaign && deployment.engineReady && deployment.settingsReady && !params?.paused;
+  const ready = engineActions.createCampaign && ENGINE_STATUS.ready && params !== null && !params.paused;
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -298,12 +298,15 @@ export function CreatePage() {
         <h2>Summary</h2>
         <div className="stats">
           <Stat label="Budget">{budget !== null && budget > 0n ? formatAmount(budget, rewardPolicy, rewardName) : "–"}</Stat>
-          <Stat label="Fee" hint="Paid to the protocol's fee address on every deposit">
+          <Stat label="Fee" hint="Paid to the protocol's fee address on every deposit, rounded up">
             {fee !== null && params
-              ? `${formatAmount(fee, rewardPolicy, rewardName)} (${(Number(params.feeBps) / 100).toFixed(2)}%)`
+              ? `${formatAmount(fee, rewardPolicy, rewardName)} (${(Math.min(params.feeBps, MAX_FEE_BPS) / 100).toFixed(2)}%)`
               : "–"}
           </Stat>
-          <Stat label="You deposit">
+          <Stat
+            label="You deposit"
+            hint="Plus the campaign output's minimum ada, which returns to you when the campaign closes"
+          >
             {fee !== null && budget !== null ? formatAmount(budget + fee, rewardPolicy, rewardName) : "–"}
           </Stat>
           <Stat label="Funder">{wallet ? "your wallet's change address" : "–"}</Stat>
@@ -314,8 +317,8 @@ export function CreatePage() {
             Create campaign
           </button>
           {!wallet && <span className="muted small">Connect a wallet to fund the campaign.</span>}
-          {wallet && !engineActions.createCampaign && (
-            <span className="muted small">Creating campaigns is not available in this version of the app yet.</span>
+          {wallet && deployment.settingsReady && settings.data === null && (
+            <span className="muted small">The protocol settings were not found, so the fee is unknown.</span>
           )}
         </div>
         <TxStatus phase={phase} />

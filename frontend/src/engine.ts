@@ -1,31 +1,28 @@
-// The one place the app calls the engine's transaction builders, which live in
-// the off-chain library (off-chain/src/engine/). Pages call only the functions
-// below and check `engineActions` to know which ones work.
+// The one place the app calls the engine's transaction builders: the off-chain
+// library's `CampaignEngine`, imported through its package root. Pages call only
+// the functions below, and check `ENGINE_STATUS` and `engineActions` to know
+// which ones work.
 //
-// Each builder returns a built, UNSIGNED Mesh `BuiltTx`, built with the
-// connected wallet as payer (`builder.build(parts, { payer: ctx.wallet })`), as
-// off-chain/src/contract.ts does. The page then signs and submits it with
-// `built.sign()` and `built.submit()` (see ./tx.ts).
-//
-// Wiring a builder in:
-//   1. Import it from the off-chain library. Its `CampaignEngine` takes
-//      `{ provider, network, wallet, settings }`, all in `EngineContext`
-//      (`settings` is `ctx.deployment.settings`), and `readShard(utxo,
-//      engine.engine)` turns a shard UTxO into the `ShardUtxo` it expects.
-//   2. Replace the function's `notReady(...)` with the call, mapping the
-//      request types below onto the library's; each TODO names its call.
-//   3. Set its flag in `engineActions` to true.
-// Give the library `ctx.provider` itself (not a copy): Mesh caches chain reads
-// per provider object, and a submit through it clears that cache.
+// Each builder returns a built, UNSIGNED Mesh `BuiltTx`, with the connected
+// wallet as payer; the page signs and submits it (see ./tx.ts). The library
+// gets the app's own provider object: Mesh caches chain reads per provider
+// object, and a submit through it clears that cache.
 
-import type { BrowserWallet, BuiltTx, UTxO } from "@meshsdk/core";
+import type { BrowserWallet, BuiltTx } from "@meshsdk/core";
+import {
+  CampaignEngine,
+  type ClaimItem,
+  engineScript,
+  hasBundledBlueprint,
+  readShard,
+} from "devx-hackathon-2026-off-chain";
 
-import type { ChainProvider } from "./chain";
-import type { ShardDatum } from "./datum";
-import type { Deployment } from "./deployment";
+import { type ChainProvider, NETWORK_ID } from "./chain";
+import { MAX_CLAIMS_INLINE, MAX_CLAIMS_WITH_REFERENCE } from "./claims";
+import { DEPLOYMENT, type Deployment, type DeploymentStatus } from "./deployment";
 import type { CampaignView, ShardView } from "./engine-state";
-import type { ProofStep } from "./merkle";
 import type { Credential } from "./plutus";
+import { errorMessage } from "./tx";
 
 /** What every builder gets: the chain, the payer and signer, and the deployment. */
 export type EngineContext = {
@@ -35,26 +32,80 @@ export type EngineContext = {
   deployment: Deployment;
 };
 
-/** Which builders are wired in. Pages disable or hide the actions that are not. */
+/** Which builders the app offers. */
 export const engineActions = {
-  createCampaign: false,
-  claim: false,
-  veto: false,
-  reclaim: false,
-  close: false,
+  createCampaign: true,
+  topUp: true,
+  claim: true,
+  veto: true,
+  reclaim: true,
+  close: true,
 };
 
-export type EngineAction = keyof typeof engineActions;
+export type EngineStatus = { ready: true } | { ready: false; reason: string };
 
-export class EngineNotReadyError extends Error {
-  constructor(what: string) {
-    super(`${what} is not available in this version of the app yet.`);
-    this.name = "EngineNotReadyError";
+/**
+ * Whether this build can make engine transactions for the deployment: the
+ * off-chain library must carry the engine's blueprint, and the script it gives
+ * for the configured Settings must be the one at the configured address.
+ */
+export function engineStatus(status: DeploymentStatus): EngineStatus {
+  if (!hasBundledBlueprint()) {
+    return {
+      ready: false,
+      reason:
+        "This build cannot make engine transactions: the off-chain library was built without the engine's " +
+        "blueprint. Build the on-chain component (just build-on-chain), then start the app again.",
+    };
   }
+  if (!status.engineReady || !status.settingsReady) {
+    return { ready: false, reason: "No engine deployment is configured yet." };
+  }
+  const { engine, settings } = status.deployment;
+  try {
+    const script = engineScript({ settingsPolicy: settings.policyId, settingsTokenName: settings.tokenName }, NETWORK_ID);
+    if (script.hash !== engine.scriptHash) {
+      return {
+        ready: false,
+        reason:
+          "The engine script in this build is not the one deployed: its hash differs from deployment.json's. " +
+          "The blueprint changed after the deployment, or deployment.json names other Settings.",
+      };
+    }
+    if (script.address !== engine.address) {
+      return { ready: false, reason: `deployment.json should name the engine address ${script.address}.` };
+    }
+  } catch (error) {
+    return { ready: false, reason: errorMessage(error) };
+  }
+  return { ready: true };
 }
 
-function notReady(what: string): never {
-  throw new EngineNotReadyError(what);
+export const ENGINE_STATUS: EngineStatus = engineStatus(DEPLOYMENT);
+
+/** Most leaves one claim transaction may hold for this deployment. */
+export const MAX_CLAIMS_PER_TX = DEPLOYMENT.deployment.engine.referenceScript
+  ? MAX_CLAIMS_WITH_REFERENCE
+  : MAX_CLAIMS_INLINE;
+
+const engines = new WeakMap<EngineContext, CampaignEngine>();
+
+/** The library's engine for this provider and wallet; one per context. */
+function engineFor(ctx: EngineContext): CampaignEngine {
+  if (!ENGINE_STATUS.ready) throw new Error(ENGINE_STATUS.reason);
+  let engine = engines.get(ctx);
+  if (!engine) {
+    const { referenceScript } = ctx.deployment.engine;
+    engine = new CampaignEngine({
+      provider: ctx.provider,
+      network: ctx.network,
+      wallet: ctx.wallet,
+      settings: ctx.deployment.settings,
+      ...(referenceScript && { referenceScript }),
+    });
+    engines.set(ctx, engine);
+  }
+  return engine;
 }
 
 export type CreateCampaignRequest = {
@@ -90,68 +141,63 @@ export type CreateCampaignResult = {
  * fee. Spec: "Create campaign".
  */
 export async function buildCreateCampaign(
-  _ctx: EngineContext,
-  _request: CreateCampaignRequest,
+  ctx: EngineContext,
+  request: CreateCampaignRequest,
 ): Promise<CreateCampaignResult> {
-  // TODO(off-chain): engine.createCampaign({ owner, operator, budget, window,
-  // vestDuration, recoveryGrace, claimDeadline, reward: { policyId:
-  // rewardPolicy, assetName: rewardName } }); it returns { built, campaignId }.
-  return notReady("Creating a campaign");
+  return engineFor(ctx).createCampaign({
+    owner: request.owner,
+    operator: request.operator,
+    reward: { policyId: request.rewardPolicy, assetName: request.rewardName },
+    budget: request.budget,
+    window: request.window,
+    vestDuration: request.vestDuration,
+    recoveryGrace: request.recoveryGrace,
+    claimDeadline: request.claimDeadline,
+  });
 }
 
-export type ClaimItem = {
-  index: number;
-  beneficiary: Credential;
-  amount: bigint;
-  proof: ProofStep[];
-};
+/** Add to a campaign's budget; the funder signs and pays the fee on the amount. Spec: "Top up". */
+export async function buildTopUp(ctx: EngineContext, campaign: CampaignView, amount: bigint): Promise<BuiltTx> {
+  return engineFor(ctx).topUp(campaign.id, amount);
+}
+
+export type { ClaimItem };
 
 /** The leaves to claim from one shard, in the order their vesting outputs follow it. */
-export type ShardClaim = {
-  utxo: UTxO;
-  datum: ShardDatum;
-  items: ClaimItem[];
-};
+export type ShardClaim = { shard: ShardView; items: ClaimItem[] };
 
 /**
- * Claim leaves from one or more shards in one transaction: each shard's
- * continuation sets the leaves' bits, and each leaf pays its amount into a
- * vesting UTxO for its beneficiary. Valid from claimable_at. Spec: "Claim (batch)".
+ * Claim leaves into vesting: each shard's continuation sets the leaves' bits,
+ * and each leaf pays its amount into a vesting UTxO for its beneficiary. Valid
+ * from claimable_at. Spec: "Claim (batch)".
  */
-export async function buildClaim(_ctx: EngineContext, _claims: ShardClaim[]): Promise<BuiltTx> {
-  // TODO(off-chain): engine.claim(claims.map((c) => ({ shard: readShard(c.utxo,
-  // engine.engine), items: c.items }))); ClaimItem has the library's shape.
-  return notReady("Claiming");
+export async function buildClaim(ctx: EngineContext, claims: ShardClaim[]): Promise<BuiltTx> {
+  const engine = engineFor(ctx);
+  return engine.claim(claims.map((c) => ({ shard: readShard(c.shard.utxo, engine.engine), items: c.items })));
 }
 
 /**
- * Veto a shard still in its challenge window, refunding its remaining funds to
- * the funder. `by` says whose key the wallet holds: the funder's or the
- * guardian's. Spec: "Veto".
+ * Veto a shard still in its challenge window, refunding it to the funder. `by`
+ * says whose key the wallet holds: the funder's or the guardian's. Spec: "Veto".
  */
-export async function buildVeto(
-  _ctx: EngineContext,
-  _shard: ShardView,
-  _by: "owner" | "guardian",
-): Promise<BuiltTx> {
-  // TODO(off-chain): engine.veto(readShard(shard.utxo, engine.engine), { by }).
-  return notReady("Vetoing an epoch");
+export async function buildVeto(ctx: EngineContext, shard: ShardView, by: "owner" | "guardian"): Promise<BuiltTx> {
+  const engine = engineFor(ctx);
+  return engine.veto(readShard(shard.utxo, engine.engine), { by });
 }
 
 /**
  * Return a shard's unclaimed funds to the funder after the claim deadline.
  * Anyone may submit it. Spec: "Reclaim".
  */
-export async function buildReclaim(_ctx: EngineContext, _shard: ShardView): Promise<BuiltTx> {
-  // TODO(off-chain): engine.reclaim(readShard(shard.utxo, engine.engine)).
-  return notReady("Reclaiming");
+export async function buildReclaim(ctx: EngineContext, shard: ShardView): Promise<BuiltTx> {
+  const engine = engineFor(ctx);
+  return engine.reclaim(readShard(shard.utxo, engine.engine));
 }
 
 /**
  * Close a campaign: burn its NFT and pay the unallocated budget to the funder.
  * Shards already posted are unaffected. Spec: "Close".
  */
-export async function buildClose(_ctx: EngineContext, _campaign: CampaignView): Promise<BuiltTx> {
-  // TODO(off-chain): engine.close(campaign.id); the budget goes to the wallet.
-  return notReady("Closing a campaign");
+export async function buildClose(ctx: EngineContext, campaign: CampaignView): Promise<BuiltTx> {
+  return engineFor(ctx).close(campaign.id);
 }

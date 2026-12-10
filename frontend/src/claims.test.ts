@@ -1,36 +1,35 @@
+import { buildTree, type Credential, type MerkleLeaf } from "devx-hackathon-2026-off-chain";
 import { describe, expect, it } from "vitest";
 
-import { checkShard, claimRequest, indexShards, leafRows } from "./claims";
-import { decodeEngineDatum, type ShardDatum } from "./datum";
+import { batchCount, checkShard, indexShards, leafRows, nextBatch } from "./claims";
 import type { ShardView } from "./engine-state";
 import type { EpochFile } from "./epochs";
-import { type Leaf, proofOf, rootOf } from "./merkle";
-import type { Credential } from "./plutus";
-import { CAMPAIGN_ID, REWARD_UNIT, SHARD_UNIT, shardCbor, utxo } from "./testing";
+import { REWARD_UNIT, SHARD_UNIT, shardDatum, utxo } from "./testing";
 
 const alice: Credential = { kind: "key", hash: "a1".repeat(28) };
 const bob: Credential = { kind: "key", hash: "b2".repeat(28) };
-const leaves: Leaf[] = [
+const leaves: MerkleLeaf[] = [
   { index: 0, beneficiary: alice, amount: 300n },
   { index: 1, beneficiary: bob, amount: 200n },
   { index: 2, beneficiary: alice, amount: 500n },
   { index: 3, beneficiary: bob, amount: 7n },
   { index: 4, beneficiary: alice, amount: 1n },
 ];
-const root = rootOf(leaves);
+const tree = buildTree(leaves);
 
-function file(only?: (leaf: Leaf) => boolean, rootHash = root.hash): EpochFile {
+function file(only?: (leaf: MerkleLeaf) => boolean, root = tree.root): EpochFile {
   return {
     source: "/epochs/test.json",
-    campaign: CAMPAIGN_ID,
+    campaign: "c1".repeat(28),
     epoch: 0,
+    total: tree.total,
     shards: [
       {
         shard: 0,
-        root: rootHash,
-        total: root.sum,
+        root,
+        total: tree.total,
         leaves: leaves
-          .map((leaf, i) => ({ ...leaf, proof: proofOf(leaves, i) }))
+          .map((leaf, i) => ({ ...leaf, proof: tree.proofs[i] }))
           .filter((leaf) => (only ? only(leaf) : true)),
       },
     ],
@@ -38,15 +37,11 @@ function file(only?: (leaf: Leaf) => boolean, rootHash = root.hash): EpochFile {
 }
 
 function onChain(claimed = "00", times = { claimableAt: 1000, claimDeadline: 5000 }) {
-  const datum = (
-    decodeEngineDatum(
-      shardCbor({ root: root.hash, total: root.sum, remaining: root.sum, leaves: 5, claimed, ...times }),
-    ) as { datum: ShardDatum }
-  ).datum;
   const view: ShardView = {
-    utxo: utxo("ab".repeat(32), 1, { lovelace: 2_000_000n, [SHARD_UNIT]: 1n, [REWARD_UNIT]: root.sum }),
-    datum,
-    held: root.sum,
+    utxo: utxo("ab".repeat(32), 1, { lovelace: 2_000_000n, [SHARD_UNIT]: 1n, [REWARD_UNIT]: tree.total }),
+    datum: shardDatum({ root: tree.root, total: tree.total, leaves: 5, claimed, ...times }),
+    held: tree.total,
+    lovelace: 2_000_000n,
     claimedLeaves: 0,
   };
   return indexShards([view]);
@@ -89,21 +84,42 @@ describe("a beneficiary's leaves", () => {
     expect(leafRows([file()], new Map(), [alice], 2000)[0].status).toBe("missing");
   });
 
-  it("marks a leaf whose proof fails", () => {
+  it("marks a leaf whose proof fails, or whose index is outside the shard", () => {
     const broken = file();
     broken.shards[0].leaves[0] = { ...broken.shards[0].leaves[0], proof: [] };
+    broken.shards[0].leaves[2] = { ...broken.shards[0].leaves[2], index: 9 };
     const rows = leafRows([broken], onChain(), [alice], 2000);
     expect(rows.find((r) => r.leaf.index === 0)?.status).toBe("invalid");
+    expect(rows.find((r) => r.leaf.index === 9)?.status).toBe("invalid");
   });
 
   it("lists a leaf once across files", () => {
     expect(leafRows([file(), { ...file(), source: "other.json" }], onChain(), [bob], 2000)).toHaveLength(2);
   });
+});
 
-  it("groups claimable leaves by shard, in index order", () => {
-    const rows = leafRows([file()], onChain(), [alice, bob], 2000).reverse();
-    const [group] = claimRequest(rows);
-    expect(group.items.map((i) => i.index)).toEqual([0, 1, 2, 3, 4]);
-    expect(group.items[2]).toMatchObject({ beneficiary: alice, amount: 500n });
+describe("claim batches", () => {
+  const rows = leafRows([file()], onChain(), [alice, bob], 2000);
+
+  it("takes at most `max` leaves of one shard, in index order", () => {
+    const { batch, done } = nextBatch([...rows].reverse(), onChain(), 3);
+    expect(done).toEqual([]);
+    expect(batch?.items.map((i) => i.index)).toEqual([0, 1, 2]);
+    expect(batch?.items[2]).toMatchObject({ beneficiary: alice, amount: 500n });
+    expect(batch?.keys).toHaveLength(3);
+  });
+
+  it("skips leaves claimed meanwhile, and stops when none is left", () => {
+    // Leaves 0, 1 and 2 were claimed by the previous transaction.
+    const { batch, done } = nextBatch(rows, onChain("e0"), 3);
+    expect(done).toHaveLength(3);
+    expect(batch?.items.map((i) => i.index)).toEqual([3, 4]);
+    expect(nextBatch(rows, onChain("f8"), 3).batch).toBeNull();
+    expect(nextBatch(rows, new Map(), 3).done).toHaveLength(5);
+  });
+
+  it("counts one transaction per `max` leaves of each shard", () => {
+    expect(batchCount(rows, 16)).toBe(1);
+    expect(batchCount(rows, 2)).toBe(3);
   });
 });

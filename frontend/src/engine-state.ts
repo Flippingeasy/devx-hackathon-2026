@@ -1,4 +1,5 @@
 // Campaigns and shards as they stand on chain, read from the engine address.
+// Datums are decoded by the off-chain library.
 //
 // Anyone can send a UTxO with any datum to a script address, so a UTxO only
 // counts when it holds its engine token: a campaign UTxO the campaign NFT
@@ -6,29 +7,32 @@
 // the engine policy. The engine mints those only in its own transactions.
 
 import type { UTxO } from "@meshsdk/core";
-
-import { countClaimed } from "./bits";
-import type { ChainProvider } from "./chain";
 import {
   type CampaignDatum,
-  decodeEngineDatum,
-  decodeSettingsDatum,
+  countClaimed,
+  decodeSettings,
+  engineDatumFromCbor,
+  findSettingsUtxo,
+  type PlutusAddress,
   type SettingsState,
   type ShardDatum,
-} from "./datum";
+} from "devx-hackathon-2026-off-chain";
+
+import type { ChainProvider } from "./chain";
 import type { Deployment, SettingsRef } from "./deployment";
-import { assetUnit } from "./format";
-import type { PlutusAddress } from "./plutus";
+import { assetUnit, isAda } from "./format";
 
 export type ShardView = {
   utxo: UTxO;
   datum: ShardDatum;
   /** Reward asset the UTxO holds. */
   held: bigint;
+  /** Lovelace the UTxO holds. */
+  lovelace: bigint;
   claimedLeaves: number;
 };
 
-/** Amounts in the reward asset, from the UTxOs at the engine address now. */
+/** Amounts in the reward asset, from the datums and values at the engine address now. */
 export type CampaignLedger = {
   /** Unallocated budget in the campaign UTxO (0 once closed). */
   unallocated: bigint;
@@ -40,10 +44,18 @@ export type CampaignLedger = {
   inShards: bigint;
   /** unallocated + allocated. */
   funded: bigint;
-  /** What the datums say the UTxOs must hold: unallocated + inShards. */
+  /** What the datums track as still held: unallocated + inShards. */
   owed: bigint;
-  /** What the UTxOs actually hold. */
+  /** Reward asset the UTxOs hold. */
   held: bigint;
+  /** The UTxOs hold at least what their datums track. */
+  covered: boolean;
+  /**
+   * Lovelace locked with the UTxOs to meet the ledger's minimum. For an ada
+   * reward it is what they hold beyond the tracked amounts; it returns to the
+   * funder at close, veto or reclaim.
+   */
+  deposit: bigint;
 };
 
 export type CampaignView = {
@@ -81,19 +93,27 @@ export function shardPhase(shard: ShardDatum, now: number): ShardPhase {
   return now < shard.claimDeadline ? "open" : "expired";
 }
 
-export function ledgerOf(campaign: { budget: bigint; held: bigint } | null, shards: ShardView[]): CampaignLedger {
+export function ledgerOf(
+  campaign: { budget: bigint; held: bigint; lovelace: bigint } | null,
+  shards: ShardView[],
+  ada: boolean,
+): CampaignLedger {
   const unallocated = campaign?.budget ?? 0n;
   const allocated = shards.reduce((sum, s) => sum + s.datum.total, 0n);
   const inShards = shards.reduce((sum, s) => sum + s.datum.remaining, 0n);
+  const owed = unallocated + inShards;
   const held = (campaign?.held ?? 0n) + shards.reduce((sum, s) => sum + s.held, 0n);
+  const lovelace = (campaign?.lovelace ?? 0n) + shards.reduce((sum, s) => sum + s.lovelace, 0n);
   return {
     unallocated,
     allocated,
     claimed: allocated - inShards,
     inShards,
     funded: unallocated + allocated,
-    owed: unallocated + inShards,
+    owed,
     held,
+    covered: held >= owed,
+    deposit: ada ? (held > owed ? held - owed : 0n) : lovelace,
   };
 }
 
@@ -104,36 +124,30 @@ export function groupEngineUtxos(utxos: UTxO[], scriptHash: string): EngineSnaps
   let ignored = 0;
 
   for (const utxo of utxos) {
-    const cbor = utxo.output.plutusData;
-    let decoded;
     try {
+      const cbor = utxo.output.plutusData;
       if (!cbor) throw new Error("no inline datum");
-      decoded = decodeEngineDatum(cbor);
+      const decoded = engineDatumFromCbor(cbor);
+      if (decoded.type === "Campaign") {
+        const datum = decoded.campaign;
+        if (quantityOf(utxo, `${scriptHash}00${datum.id}`) !== 1n || campaigns.has(datum.id)) {
+          throw new Error("not a genuine campaign");
+        }
+        campaigns.set(datum.id, { utxo, datum });
+      } else {
+        const datum = decoded.shard;
+        if (quantityOf(utxo, `${scriptHash}01${datum.campaign}`) !== 1n) throw new Error("not a genuine shard");
+        const view: ShardView = {
+          utxo,
+          datum,
+          held: quantityOf(utxo, assetUnit(datum.rewardPolicy, datum.rewardName)),
+          lovelace: quantityOf(utxo, "lovelace"),
+          claimedLeaves: countClaimed(datum.claimed, datum.leaves),
+        };
+        shards.set(datum.campaign, [...(shards.get(datum.campaign) ?? []), view]);
+      }
     } catch {
       ignored++;
-      continue;
-    }
-    if (decoded.kind === "campaign") {
-      const { datum } = decoded;
-      const genuine = quantityOf(utxo, `${scriptHash}00${datum.id}`) === 1n;
-      if (!genuine || campaigns.has(datum.id)) {
-        ignored++;
-        continue;
-      }
-      campaigns.set(datum.id, { utxo, datum });
-    } else {
-      const { datum } = decoded;
-      if (quantityOf(utxo, `${scriptHash}01${datum.campaign}`) !== 1n) {
-        ignored++;
-        continue;
-      }
-      const view: ShardView = {
-        utxo,
-        datum,
-        held: quantityOf(utxo, assetUnit(datum.rewardPolicy, datum.rewardName)),
-        claimedLeaves: countClaimed(datum.claimed, datum.leaves),
-      };
-      shards.set(datum.campaign, [...(shards.get(datum.campaign) ?? []), view]);
     }
   }
 
@@ -145,6 +159,7 @@ export function groupEngineUtxos(utxos: UTxO[], scriptHash: string): EngineSnaps
     );
     // A closed campaign is described by its shards, which copy its asset, owner and deadline.
     const source = campaign?.datum ?? own[0].datum;
+    const ada = isAda(source.rewardPolicy, source.rewardName);
     const held = campaign
       ? quantityOf(campaign.utxo, assetUnit(campaign.datum.rewardPolicy, campaign.datum.rewardName))
       : 0n;
@@ -157,7 +172,13 @@ export function groupEngineUtxos(utxos: UTxO[], scriptHash: string): EngineSnaps
       owner: source.owner,
       claimDeadline: source.claimDeadline,
       shards: own,
-      ledger: ledgerOf(campaign ? { budget: campaign.datum.budget, held } : null, own),
+      ledger: ledgerOf(
+        campaign
+          ? { budget: campaign.datum.budget, held, lovelace: quantityOf(campaign.utxo, "lovelace") }
+          : null,
+        own,
+        ada,
+      ),
       claimedLeaves: own.reduce((n, s) => n + s.claimedLeaves, 0),
       totalLeaves: own.reduce((n, s) => n + s.datum.leaves, 0),
     };
@@ -177,15 +198,9 @@ export async function loadEngine(provider: ChainProvider, deployment: Deployment
 
 export type SettingsSnapshot = { utxo: UTxO; state: SettingsState };
 
-/** The Settings UTxO (the one holding the settings NFT) and its engine parameters. */
+/** The Settings UTxO (the one holding the settings NFT) and the engine parameters it holds. */
 export async function loadSettings(provider: ChainProvider, ref: SettingsRef): Promise<SettingsSnapshot | null> {
-  const utxos = await provider.fetchAddressUTxOs(ref.address, ref.policyId + ref.tokenName);
-  const utxo = utxos.find((u) => u.output.plutusData !== undefined);
+  const utxo = await findSettingsUtxo(provider, ref);
   if (!utxo?.output.plutusData) return null;
-  return { utxo, state: decodeSettingsDatum(utxo.output.plutusData) };
-}
-
-/** The fee on a deposit, as the engine computes it: amount × fee_bps / 10000, rounded down. */
-export function feeOn(amount: bigint, feeBps: bigint): bigint {
-  return (amount * feeBps) / 10_000n;
+  return { utxo, state: decodeSettings(utxo.output.plutusData).state };
 }

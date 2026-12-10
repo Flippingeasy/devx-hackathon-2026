@@ -13,7 +13,15 @@
     "resolveJsonModule": true,
     "isolatedModules": true,
     "skipLibCheck": true,
-    "noEmit": true
+    "noEmit": true,
+    // The linked off-chain library's types import Mesh too: read them from this
+    // folder's copy, as the bundle does (resolve.dedupe in vite.config.ts).
+    "paths": {
+      "@meshsdk/core": ["./node_modules/@meshsdk/core"],
+      "@meshsdk/transaction": ["./node_modules/@meshsdk/transaction"],
+      "@meshsdk/wallet": ["./node_modules/@meshsdk/wallet"],
+      "@contracts-library/meshjs": ["./node_modules/@contracts-library/meshjs"]
+    }
   },
   "include": ["src", "vite.config.ts"]
 }

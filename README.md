@@ -131,8 +131,36 @@ just -f off-chain/Justfile report
 
 ## Preprod deployment
 
-Not deployed yet. The script addresses, policy IDs and example transactions
-will be listed here.
+Deployed on 10 December 2026. `frontend/src/deployment.json`,
+`off-chain/settings.json` and `off-chain/engine.json` point at it.
+
+| What | Value |
+|---|---|
+| Engine script hash and policy ID | `cb4e005c1033f66f3e2468f45183c19652e44d2700b4bf26fea18528` |
+| Engine address | `addr_test1wr95uqzuzqelvme7y350g5vrcxt99ezdyuqtf0exl6sc22q9zgsf6` |
+| Engine reference script | `9b2ee0e06c820a5974e31dc72834dae3d8b3dfd5a6f765d9b72ccd5ad745a011#0` |
+| Settings policy ID (token name `settings`) | `4db51187d6171e87aa4a98500b17c9006336434a52c8bffc3d11b8ca` |
+| Settings address | `addr_test1wpxm2yv86ct3apa2f2v9qzcheyqxxdjrfffv30lu85gm3js5ntdxz` |
+| Linear vesting script hash (ContractsLibrary) | `22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1` |
+| Linear vesting address | `addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq` |
+| Demo token `DEMO-LP` policy ID | `600af10edd5d1cbc6f3623e57267d631b9258219bf47d30d562a1fd6` |
+
+A first campaign, `854a52252bf5ecbdcf425e997ac00401ab03b0f4b3a74910742a19fd`,
+rewards the holders of `DEMO-LP` in test ada:
+
+| Step | Transaction |
+|---|---|
+| Launch Settings | `83a13f6426036db4e9f16da15208e3edc0989fa21a0e46e3a8482b6cd40990c7` |
+| Mint the demo token to three holders | `59750e098bfb50de646ce6271d503ede2e05be5ea290f6495eb75068dd3e9dbb` |
+| Create the campaign (500 test ada) | `0e0ed4bcaf0830a493b844f0674f12a583f6ba93b139df0b75f8ab5673824369` |
+| Post epoch 0 (100 test ada, three rewards) | `8ea2f6975b7ddb85bba1f64cba11b9a7287edd9c38a0ae1f357658c4750dd3d8` |
+| Claim one reward into vesting | `706c195b78eb5f4b12484bb240bf510378efac98a5e6e8f0d83f185800db5ab1` |
+
+The epoch's rewards came from two holder snapshots, in
+[`demo/snapshots.json`](demo/snapshots.json); the split is in
+[`demo/allocations.json`](demo/allocations.json), and the published epoch file
+is `frontend/public/epochs/854a52252bf5-epoch-0.json`. Two rewards are still
+unclaimed.
 
 ## Team
 

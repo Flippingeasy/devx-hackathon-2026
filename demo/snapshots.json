@@ -1,0 +1,43 @@
+{
+  "asset": "600af10edd5d1cbc6f3623e57267d631b9258219bf47d30d562a1fd6.44454d4f2d4c50",
+  "network": "preprod",
+  "start": 1796931859000,
+  "end": 1796931934000,
+  "exclude": [],
+  "snapshots": [
+    {
+      "time": 1796931859000,
+      "balances": [
+        {
+          "address": "addr_test1qpfrlgrlkxnv09v6x5wkgt4ax7p0pgs6qzvxjwtz83ta9lm0mcste63egp2g6l8hlfy6mhjhu52sxgpn7w442yfrefzsxy2d5c",
+          "balance": "3000"
+        },
+        {
+          "address": "addr_test1qpy8gf3ghtgj3es89jdkefwut43cth6lm4etw4vwary03u2qfnmqfcvm9xp0ddap0kajvd00qsz9cyw6rxj4qj40xncqes4f69",
+          "balance": "2000"
+        },
+        {
+          "address": "addr_test1qz432qnxlzacef0l4lr93eqlwex8f579eqmgrn7g07y3c4jjcc7243m045hfl653tvtmtuxkvgp77a8tv88v2yauegsq5gknp4",
+          "balance": "5000"
+        }
+      ]
+    },
+    {
+      "time": 1796931934000,
+      "balances": [
+        {
+          "address": "addr_test1qpfrlgrlkxnv09v6x5wkgt4ax7p0pgs6qzvxjwtz83ta9lm0mcste63egp2g6l8hlfy6mhjhu52sxgpn7w442yfrefzsxy2d5c",
+          "balance": "3000"
+        },
+        {
+          "address": "addr_test1qpy8gf3ghtgj3es89jdkefwut43cth6lm4etw4vwary03u2qfnmqfcvm9xp0ddap0kajvd00qsz9cyw6rxj4qj40xncqes4f69",
+          "balance": "2000"
+        },
+        {
+          "address": "addr_test1qz432qnxlzacef0l4lr93eqlwex8f579eqmgrn7g07y3c4jjcc7243m045hfl653tvtmtuxkvgp77a8tv88v2yauegsq5gknp4",
+          "balance": "5000"
+        }
+      ]
+    }
+  ]
+}

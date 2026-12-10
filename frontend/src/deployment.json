@@ -1,12 +1,16 @@
 {
   "network": "preprod",
   "engine": {
-    "address": "",
-    "scriptHash": ""
+    "address": "addr_test1wr95uqzuzqelvme7y350g5vrcxt99ezdyuqtf0exl6sc22q9zgsf6",
+    "scriptHash": "cb4e005c1033f66f3e2468f45183c19652e44d2700b4bf26fea18528",
+    "referenceScript": {
+      "txHash": "9b2ee0e06c820a5974e31dc72834dae3d8b3dfd5a6f765d9b72ccd5ad745a011",
+      "outputIndex": 0
+    }
   },
   "settings": {
-    "policyId": "",
-    "tokenName": "",
-    "address": ""
+    "policyId": "4db51187d6171e87aa4a98500b17c9006336434a52c8bffc3d11b8ca",
+    "tokenName": "73657474696e6773",
+    "address": "addr_test1wpxm2yv86ct3apa2f2v9qzcheyqxxdjrfffv30lu85gm3js5ntdxz"
   }
 }

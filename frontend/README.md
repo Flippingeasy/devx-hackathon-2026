@@ -2,8 +2,10 @@
 
 A web app for the incentive campaign engine on Cardano **preprod**. It lists
 campaigns and their epochs, lets you claim rewards from published epoch files,
-withdraw vested rewards, and create a campaign. It is built with Vite, React
-and `@meshsdk/core` 2.0.1, and connects to CIP-30 browser wallets.
+withdraw vested rewards, and create, top up, veto, reclaim and close. It is
+built with Vite, React and `@meshsdk/core` 2.0.1, connects to CIP-30 browser
+wallets, and builds every engine transaction with the project's off-chain
+library.
 
 ## Run it
 
@@ -23,7 +25,31 @@ wallet to preprod before connecting it.
 | `test`  | Runs the unit tests. |
 | `clean` | Removes `node_modules/` and `dist/`. |
 
-Each recipe installs the npm dependencies first when they are missing.
+`dev`, `build` and `test` first build the off-chain library (`../off-chain/dist`)
+when it is missing or older than its sources or `../blueprint/plutus.json`, then
+install the npm dependencies when they are missing. The first run therefore
+takes a minute or two.
+
+## The off-chain library
+
+The app depends on the project's off-chain package through its package root,
+`"devx-hackathon-2026-off-chain": "file:../off-chain"`, never its source. It
+decodes the engine's datums and Settings, computes the deposit fee, checks
+Merkle proofs and reads epoch files with it, and builds every engine
+transaction with its `CampaignEngine` (see `src/engine.ts`).
+
+That package bundles `blueprint/plutus.json` when it is built. If it was built
+without one, the app still reads the chain, but says it cannot make engine
+transactions until the on-chain component is built and the app restarted. It
+also refuses to build when the engine script it bundles is not the one at the
+address in `src/deployment.json`.
+
+`vite.config.ts` resolves `@meshsdk/core`, the Mesh packages under it and
+`@contracts-library/meshjs` from this folder (`resolve.dedupe`), and
+`tsconfig.json` does the same for types, so the bundle holds one copy of each
+rather than a second from `../off-chain/node_modules`. The one exception is
+deliberate: `@meshsdk/provider` 1.9.2, which `@meshsdk/core` 2.0.1 depends on,
+keeps its own 1.9.2 copies of `@meshsdk/common` and `@meshsdk/core-cst`.
 
 ## Choosing a provider
 
@@ -50,11 +76,21 @@ them. Use preprod keys you are happy to expose that way.
 
 ## Deployment
 
-`src/deployment.json` names the preprod deployment: the engine's address and
-script hash, and the Settings instance the engine reads (`policyId`,
-`tokenName` and `address` of the settings NFT). Until the engine address is
-filled in, the pages say that no deployment is configured. The vesting address
-comes from `@contracts-library/meshjs` 0.2.0 (script hash `22de5b9b…8bb1`).
+`src/deployment.json` names the preprod deployment:
+
+| Field | Meaning |
+|-------|---------|
+| `engine.address`, `engine.scriptHash` | The engine's address and script hash. |
+| `engine.referenceScript` | Optional `{ "txHash": …, "outputIndex": … }` of an output holding the engine script as a reference script, or `null`. |
+| `settings.policyId`, `settings.tokenName`, `settings.address` | The Settings instance the engine reads: its NFT and the address holding it. |
+
+Until the engine address is filled in, the pages say that no deployment is
+configured. Editing the file while `dev` runs reloads the page.
+
+Without a reference script every engine transaction carries the script, and a
+claim fits about 8 leaves; with one it fits 16. The Claim page sends at most
+that many leaves of one shard per transaction. The vesting address comes from
+`@contracts-library/meshjs` 0.2.0 (script hash `22de5b9b…8bb1`).
 
 ## Pages
 
@@ -62,28 +98,37 @@ comes from `@contracts-library/meshjs` 0.2.0 (script hash `22de5b9b…8bb1`).
   reward asset, window, vesting, recovery grace, deadline, next epoch), its
   epochs (root, total, remaining, claimed leaves, claimable at), the protocol
   settings, and a reconciliation of funded, allocated, claimed and remaining
-  amounts against what the UTxOs hold. Only UTxOs that hold their engine token
-  are shown.
+  amounts as the datums track them, checked against what the UTxOs hold. The
+  min-ada locked with the UTxOs is shown apart, as deposits. Only UTxOs that
+  hold their engine token are shown. The funder can top up and close; the
+  funder or the guardian can veto an epoch in its challenge window; anyone can
+  return an epoch's unclaimed funds to the funder after the claim deadline.
 - **Claim**: loads epoch files, checks each against the root posted on chain,
   and lists the leaves of the connected wallet (or of an address you enter)
-  with their state, read from the shard's claimed-leaf bitmap.
+  with their state, read from the shard's claimed-leaf bitmap. Claiming more
+  leaves than one transaction holds sends several transactions in turn, each
+  signed in the wallet, and shows their progress.
 - **Vesting**: the positions at the vesting address whose beneficiary is the
   wallet's key, with vested, withdrawn, withdrawable and still-vesting amounts.
   **Withdraw** builds the library's `claimParts` transaction.
 - **Create campaign**: the reward asset, budget, challenge window, vesting
-  duration, recovery grace, claim deadline and operator, with the fee from
-  Settings.
+  duration, recovery grace, claim deadline and operator, with the deposit fee
+  the engine charges: `ceil(amount × min(fee_bps, 1000) / 10000)`, from Settings.
+
+The read side works without a wallet; every transaction needs one, on preprod.
 
 ## Epoch files
 
 The Claim page loads every `*.json` file in `public/epochs/` (the dev server
-lists them at `/epochs/index.json`), a file from a URL, or a file from disk.
-A file holds one epoch of one campaign:
+lists them at `/epochs/index.json`), a file from a URL, or a file from disk,
+and reads it with the off-chain library's `epochFromJson`. A file holds one
+epoch of one campaign, as the library's `epochToJson` writes it:
 
 ```json
 {
   "campaign": "<28-byte campaign id, hex>",
   "epoch": 0,
+  "total": "1000000",
   "shards": [
     {
       "shard": 0,
@@ -102,17 +147,16 @@ A file holds one epoch of one campaign:
 }
 ```
 
-This is the format the off-chain library's `epochToJson` writes; its other
-fields (`total`, a leaf's `address`, `period`, `balanceDays`) are ignored here.
-Amounts may be JSON numbers or decimal strings. A beneficiary may also be a
-bare key hash or a bech32 address. A proof step's `left` is true when the
-sibling sits on the left. When a file holds every leaf of a shard, the app
-rebuilds the tree and compares it with the root and total on chain; otherwise
-it checks each leaf's proof.
+Amounts are decimal strings (JSON numbers also work). A leaf may also carry
+the beneficiary's `address`, and the epoch its `period` and `balanceDays`. A
+proof step's `left` is true when the sibling sits on the left. When a file
+holds every leaf of a shard, the app rebuilds the tree and compares it with the
+root and total on chain; otherwise it checks each leaf's proof.
 
 ## Engine transactions
 
-`src/engine.ts` is the one place the app calls the engine's transaction
-builders from the off-chain library. Each function there builds an unsigned
-transaction with the connected wallet as payer; `engineActions` says which are
-available, and pages disable or hide the others.
+`src/engine.ts` is the one place the app calls the off-chain library's
+`CampaignEngine`, giving it the app's own provider object and the connected
+wallet as payer. Each function there builds an unsigned transaction; the page
+asks the wallet to sign it, submits it through the provider, and waits until it
+is in a block.
