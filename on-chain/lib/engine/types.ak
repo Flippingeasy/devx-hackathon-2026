@@ -1,0 +1,132 @@
+//// On-chain state and actions of the incentive campaign engine.
+//// See `spec/campaign-engine.md`.
+
+use cardano/address.{Address, Credential}
+use cardano/assets.{AssetName, PolicyId}
+use cardano/transaction.{OutputReference}
+
+/// The protocol-wide parameters stored in the contracts-library Settings UTxO.
+/// `settings_typed` only accepts `Constr(0, [_])` values, so the parameters are
+/// wrapped in a single-field record.
+pub type ProtocolSettings {
+  params: EngineParams,
+}
+
+pub type EngineParams {
+  /// Blocks new campaigns, top-ups and epochs. Claims, vetoes, reclaims and
+  /// closing are never paused.
+  paused: Bool,
+  /// Fee on every deposit into a campaign, in basis points.
+  fee_bps: Int,
+  /// Where fees are paid.
+  fee_address: Address,
+  /// May veto any pending epoch, alongside the campaign's own funder.
+  guardian: Credential,
+  /// Shortest challenge window a campaign may use, in milliseconds.
+  min_window: Int,
+}
+
+/// A funded campaign: the unallocated budget plus the campaign NFT.
+pub type CampaignDatum {
+  /// 28 bytes: blake2b_224(seed.transaction_id ‖ u16be(seed.output_index)).
+  id: ByteArray,
+  /// The funder. Its payment credential authorizes top-ups, closing and
+  /// vetoes; refunds and reclaims are paid to this exact address.
+  owner: Address,
+  /// Posts epoch roots.
+  operator: Credential,
+  reward_policy: PolicyId,
+  reward_name: AssetName,
+  /// Unallocated budget held by this UTxO.
+  budget: Int,
+  /// Challenge window for every epoch, in milliseconds.
+  window: Int,
+  /// Length of each claim's linear vesting, in milliseconds.
+  vest_duration: Int,
+  /// After vest_end + recovery_grace the funder may recover what a claimant
+  /// never withdrew from vesting.
+  recovery_grace: Int,
+  /// After this time unclaimed shard funds can be returned to the funder.
+  claim_deadline: Int,
+  /// The next epoch number to post.
+  next_epoch: Int,
+}
+
+/// One shard of one epoch: a Merkle sum root, the funds it commits, and a
+/// bitmap of the leaves already paid.
+pub type ShardDatum {
+  campaign: ByteArray,
+  epoch: Int,
+  shard: Int,
+  /// 32-byte Merkle sum root over this shard's leaves.
+  root: ByteArray,
+  /// The sum the root commits to; the shard is funded with exactly this much.
+  total: Int,
+  /// `total` minus the amounts already claimed.
+  remaining: Int,
+  /// Number of leaf indices (1..2048).
+  leaves: Int,
+  /// ceil(leaves / 8) bytes; bit i is byte i / 8, mask 0x80 >> (i % 8).
+  claimed: ByteArray,
+  /// The challenge window ends and claims open at this time.
+  claimable_at: Int,
+  claim_deadline: Int,
+  owner: Address,
+  reward_policy: PolicyId,
+  reward_name: AssetName,
+  vest_start: Int,
+  vest_end: Int,
+  recovery_time: Int,
+}
+
+pub type EngineDatum {
+  Campaign(CampaignDatum)
+  Shard(ShardDatum)
+}
+
+/// What the operator posts for one shard.
+pub type ShardSpec {
+  root: ByteArray,
+  total: Int,
+  leaves: Int,
+}
+
+/// One step of a Merkle sum proof: the sibling's hash and sum, and whether
+/// the sibling sits on the left.
+pub type ProofStep {
+  hash: ByteArray,
+  sum: Int,
+  left: Bool,
+}
+
+/// One leaf being claimed.
+pub type ClaimItem {
+  index: Int,
+  beneficiary: Credential,
+  amount: Int,
+  proof: List<ProofStep>,
+}
+
+pub type SpendAction {
+  /// Campaign: allocate budget to a new epoch of shards (operator).
+  PostEpoch { cont_ix: Int, shards: List<ShardSpec> }
+  /// Campaign: add budget (funder). Pays the fee on the added amount.
+  TopUp { cont_ix: Int, amount: Int, fee_ix: Int }
+  /// Campaign: burn the NFT and withdraw the unallocated budget (funder).
+  Close
+  /// Shard: pay leaves into library vesting (anyone).
+  Claim { cont_ix: Int, claims: List<ClaimItem> }
+  /// Shard: refund a pending epoch before claims open (funder or guardian).
+  Veto { out_ix: Int }
+  /// Shard: return unclaimed funds to the funder after the deadline (anyone).
+  Reclaim { out_ix: Int }
+}
+
+pub type MintAction {
+  /// Mint the campaign NFT, one-shot on `seed`.
+  CreateCampaign { seed: OutputReference, out_ix: Int, fee_ix: Int }
+  /// Mint one shard token per shard, alongside `PostEpoch`.
+  MintShards
+  /// Burn tokens, alongside `Close`, `Veto` or `Reclaim`.
+  BurnTokens
+}
