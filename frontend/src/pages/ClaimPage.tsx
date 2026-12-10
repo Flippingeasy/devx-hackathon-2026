@@ -1,0 +1,338 @@
+import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+
+import {
+  checkShard,
+  claimRequest,
+  indexShards,
+  type LeafRow,
+  leafRows,
+  type LeafStatus,
+  type ShardCheck,
+} from "../claims";
+import { Amount, Badge, Card, Hash, Loading, Notice, type Tone, TxStatus, useBeneficiary, When } from "../components";
+import { buildClaim, engineActions } from "../engine";
+import { loadEngine } from "../engine-state";
+import { type EpochFile, type EpochShard, fetchEpochFile, listEpochFiles, readEpochFile } from "../epochs";
+import { formatAmount } from "../format";
+import { useAsync, useNow } from "../hooks";
+import { useApp } from "../state";
+import { errorMessage, isBusy, signSubmitAwait, type TxPhase } from "../tx";
+import { DeploymentNotice } from "./CampaignsPage";
+
+type Loaded = { source: string; file?: EpochFile; error?: string };
+
+const STATUS: Record<LeafStatus, { label: string; tone: Tone; hint: string }> = {
+  claimable: { label: "Claimable", tone: "good", hint: "Claim it into vesting now." },
+  claimed: { label: "Claimed", tone: "neutral", hint: "Already paid into vesting: see the Vesting page." },
+  challenge: { label: "Challenge window", tone: "warn", hint: "Claims open when the epoch's challenge window ends." },
+  expired: { label: "Deadline passed", tone: "neutral", hint: "The campaign's claim deadline has passed." },
+  missing: {
+    label: "Not on chain",
+    tone: "neutral",
+    hint: "No shard on chain for it: not posted yet, vetoed, or returned to the funder.",
+  },
+  mismatch: { label: "Root differs", tone: "bad", hint: "The file does not match the root posted on chain." },
+  invalid: { label: "Proof fails", tone: "bad", hint: "The leaf's proof does not verify against the root on chain." },
+  zero: { label: "Nothing to claim", tone: "neutral", hint: "The leaf's amount is zero." },
+};
+
+const CHECK: Record<ShardCheck["status"], { label: string; tone: Tone }> = {
+  verified: { label: "matches the root on chain", tone: "good" },
+  partial: { label: "root matches; partial file", tone: "info" },
+  corrupt: { label: "leaves do not hash to the root on chain", tone: "bad" },
+  mismatch: { label: "differs from the root on chain", tone: "bad" },
+  missing: { label: "not on chain", tone: "neutral" },
+};
+
+function FileSummary({ loaded, checks, onRemove }: { loaded: Loaded; checks: ShardCheck[]; onRemove: () => void }) {
+  const { file } = loaded;
+  return (
+    <li className="file">
+      <div className="file-head">
+        <span className="mono">{loaded.source}</span>
+        <button type="button" className="link" onClick={onRemove}>
+          Remove
+        </button>
+      </div>
+      {loaded.error && <p className="field-error">{loaded.error}</p>}
+      {file && (
+        <p className="muted small">
+          Campaign <Hash value={file.campaign} />, epoch {file.epoch}: {file.shards.length} shard
+          {file.shards.length === 1 ? "" : "s"}, {file.shards.reduce((n, s) => n + s.leaves.length, 0)} leaves.{" "}
+          {file.shards.map((shard, i) => (
+            <span key={shard.shard} className="check">
+              Shard {shard.shard} <Badge tone={CHECK[checks[i].status].tone}>{CHECK[checks[i].status].label}</Badge>
+            </span>
+          ))}
+        </p>
+      )}
+    </li>
+  );
+}
+
+export function ClaimPage() {
+  const app = useApp();
+  const { provider, deployment, version, wallet, engineContext } = app;
+  const now = useNow(15_000);
+  const { beneficiary, picker } = useBeneficiary();
+  const [files, setFiles] = useState<Loaded[]>([]);
+  const [url, setUrl] = useState("");
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [phase, setPhase] = useState<TxPhase>({ step: "idle" });
+
+  const addLoaded = useCallback((loaded: Loaded) => {
+    setFiles((all) => [...all.filter((f) => f.source !== loaded.source), loaded]);
+  }, []);
+
+  const loadUrl = useCallback(
+    (source: string) =>
+      fetchEpochFile(source).then(
+        (file) => addLoaded({ source, file }),
+        (error: unknown) => addLoaded({ source, error: errorMessage(error) }),
+      ),
+    [addLoaded],
+  );
+
+  // The files published with the app, in public/epochs.
+  useEffect(() => {
+    listEpochFiles().then((urls) => urls.forEach((u) => void loadUrl(u)), () => undefined);
+  }, [loadUrl]);
+
+  const engine = useAsync(
+    async () => (provider && deployment.engineReady ? loadEngine(provider, deployment.deployment) : null),
+    [provider, deployment, version],
+  );
+  const onChain = useMemo(
+    () => indexShards(engine.data?.campaigns.flatMap((c) => c.shards) ?? []),
+    [engine.data],
+  );
+  const parsed = useMemo(() => files.flatMap((f) => (f.file ? [f.file] : [])), [files]);
+  // Checking a whole shard hashes every leaf, so do it once per file and chain read.
+  const checks = useMemo(() => {
+    const map = new Map<EpochShard, ShardCheck>();
+    for (const file of parsed) for (const shard of file.shards) map.set(shard, checkShard(file, shard, onChain));
+    return map;
+  }, [parsed, onChain]);
+  const credentialKey = beneficiary.credentials.map((c) => `${c.kind}:${c.hash}`).join(",");
+  const rows = useMemo(
+    () =>
+      leafRows(parsed, onChain, beneficiary.credentials, now, (file, shard) =>
+        checks.get(shard) ?? checkShard(file, shard, onChain),
+      ),
+    // `credentialKey` stands for `beneficiary.credentials`, a new array on every render.
+    [parsed, onChain, checks, credentialKey, now],
+  );
+  const claimable = rows.filter((r) => r.status === "claimable");
+  const chosen = claimable.filter((r) => selected.has(r.key));
+  const busy = isBusy(phase);
+
+  const submitUrl = (event: FormEvent) => {
+    event.preventDefault();
+    const source = url.trim();
+    if (!source) return;
+    void loadUrl(source).then(() => setUrl(""));
+  };
+
+  const onPick = (list: FileList | null) => {
+    for (const file of Array.from(list ?? [])) {
+      readEpochFile(file).then(
+        (epoch) => addLoaded({ source: file.name, file: epoch }),
+        (error: unknown) => addLoaded({ source: file.name, error: errorMessage(error) }),
+      );
+    }
+  };
+
+  const toggle = (row: LeafRow) =>
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(row.key)) next.delete(row.key);
+      else next.add(row.key);
+      return next;
+    });
+
+  const claim = async () => {
+    if (!engineContext || !wallet) return;
+    setPhase({ step: "building" });
+    try {
+      const built = await buildClaim(engineContext, claimRequest(chosen));
+      await signSubmitAwait(built, wallet.api, setPhase);
+      setSelected(new Set());
+      app.refresh();
+    } catch (error) {
+      setPhase({ step: "failed", message: errorMessage(error) });
+    }
+  };
+
+  // Totals of the rows by asset, for the summary line.
+  const totals = new Map<string, { policy: string; name: string; claimable: bigint; claimed: bigint }>();
+  for (const row of rows) {
+    const d = row.onChain?.datum;
+    if (!d) continue;
+    const key = `${d.rewardPolicy}.${d.rewardName}`;
+    const t = totals.get(key) ?? { policy: d.rewardPolicy, name: d.rewardName, claimable: 0n, claimed: 0n };
+    if (row.status === "claimable") t.claimable += row.leaf.amount;
+    if (row.status === "claimed") t.claimed += row.leaf.amount;
+    totals.set(key, t);
+  }
+
+  return (
+    <div className="page">
+      <div className="page-head">
+        <h1>Claim rewards</h1>
+        <p className="muted">
+          Each epoch's rewards are published as a file of leaves with Merkle proofs. Load the files, check them against
+          the roots on chain, and claim your leaves: each claim pays into linear vesting for you.
+        </p>
+      </div>
+
+      <DeploymentNotice />
+
+      <Card title="Epoch files">
+        {files.length === 0 ? (
+          <p className="muted">No epoch files loaded. Files in public/epochs load on their own; add others below.</p>
+        ) : (
+          <ul className="files">
+            {files.map((loaded) => (
+              <FileSummary
+                key={loaded.source}
+                loaded={loaded}
+                checks={
+                  loaded.file?.shards.map((s) => checks.get(s) ?? checkShard(loaded.file!, s, onChain)) ?? []
+                }
+                onRemove={() => setFiles((all) => all.filter((f) => f.source !== loaded.source))}
+              />
+            ))}
+          </ul>
+        )}
+        <form className="inline-form" onSubmit={submitUrl}>
+          <input
+            type="url"
+            placeholder="https://… epoch file URL"
+            value={url}
+            onChange={(e) => setUrl(e.target.value)}
+            aria-label="Epoch file URL"
+          />
+          <button type="submit" disabled={!url.trim()}>
+            Load URL
+          </button>
+          <label className="button secondary">
+            Open file…
+            <input
+              type="file"
+              accept="application/json,.json"
+              multiple
+              hidden
+              onChange={(e) => {
+                onPick(e.target.files);
+                e.target.value = ""; // so the same file can be picked again
+              }}
+            />
+          </label>
+        </form>
+      </Card>
+
+      <Card title="Your rewards">
+        {picker}
+        {engine.loading && !engine.data && deployment.engineReady && <Loading>Reading epochs on chain…</Loading>}
+        {engine.error && <Notice tone="bad">Could not read the engine address: {engine.error}</Notice>}
+        {beneficiary.credentials.length === 0 ? (
+          <p className="muted">Connect a wallet, or enter an address above, to see its rewards.</p>
+        ) : rows.length === 0 ? (
+          <p className="muted">No leaves for this beneficiary in the loaded files.</p>
+        ) : (
+          <>
+            <p className="summary">
+              {[...totals.values()].map((t) => (
+                <span key={`${t.policy}.${t.name}`}>
+                  {formatAmount(t.claimable, t.policy, t.name)} claimable, {formatAmount(t.claimed, t.policy, t.name)}{" "}
+                  claimed.{" "}
+                </span>
+              ))}
+            </p>
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th />
+                    <th>Campaign</th>
+                    <th>Epoch</th>
+                    <th>Shard</th>
+                    <th>Leaf</th>
+                    <th className="num">Amount</th>
+                    <th>Status</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((row) => {
+                    const d = row.onChain?.datum;
+                    const status = STATUS[row.status];
+                    return (
+                      <tr key={row.key}>
+                        <td>
+                          <input
+                            type="checkbox"
+                            aria-label="Select to claim"
+                            disabled={row.status !== "claimable" || busy}
+                            checked={selected.has(row.key)}
+                            onChange={() => toggle(row)}
+                          />
+                        </td>
+                        <td>
+                          <Hash value={row.campaign} />
+                        </td>
+                        <td>{row.epoch}</td>
+                        <td>{row.shard}</td>
+                        <td>{row.leaf.index}</td>
+                        <td className="num">
+                          {d ? (
+                            <Amount value={row.leaf.amount} policy={d.rewardPolicy} name={d.rewardName} />
+                          ) : (
+                            row.leaf.amount.toString()
+                          )}
+                        </td>
+                        <td title={status.hint}>
+                          <Badge tone={status.tone}>{status.label}</Badge>
+                          {row.status === "challenge" && d && (
+                            <span className="muted small">
+                              {" "}
+                              opens <When ms={d.claimableAt} now={now} />
+                            </span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            <div className="actions">
+              {claimable.length > 0 && (
+                <button
+                  type="button"
+                  className="link"
+                  disabled={busy}
+                  onClick={() => setSelected(new Set(claimable.map((r) => r.key)))}
+                >
+                  Select all claimable
+                </button>
+              )}
+              <button
+                type="button"
+                className="primary"
+                disabled={!engineActions.claim || !wallet || chosen.length === 0 || busy}
+                onClick={() => void claim()}
+              >
+                Claim {chosen.length > 0 ? `${chosen.length} leaf${chosen.length === 1 ? "" : "s"}` : "selected"}
+              </button>
+              {!wallet && <span className="muted small">Connect a wallet to pay the fees and sign.</span>}
+              {wallet && !engineActions.claim && (
+                <span className="muted small">Claiming is not available in this version of the app yet.</span>
+              )}
+            </div>
+            <TxStatus phase={phase} />
+          </>
+        )}
+      </Card>
+    </div>
+  );
+}

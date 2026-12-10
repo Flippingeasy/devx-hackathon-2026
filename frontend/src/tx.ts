@@ -1,0 +1,68 @@
+// Signing, submitting and following a built transaction, and turning the
+// errors of wallets, providers and Mesh into one readable line.
+
+import type { BrowserWallet, BuiltTx } from "@meshsdk/core";
+
+export type TxPhase =
+  | { step: "idle" }
+  | { step: "building" }
+  | { step: "signing" }
+  | { step: "submitting" }
+  | { step: "confirming"; hash: string }
+  | { step: "confirmed"; hash: string }
+  | { step: "unconfirmed"; hash: string }
+  | { step: "failed"; message: string; hash?: string };
+
+export function isBusy(phase: TxPhase): boolean {
+  return ["building", "signing", "submitting", "confirming"].includes(phase.step);
+}
+
+/** Pull a readable message out of a provider's JSON error text. */
+function fromJsonText(text: string): string | null {
+  try {
+    const parsed = JSON.parse(text) as { data?: unknown; status?: unknown };
+    const data = parsed.data as { message?: unknown; error?: unknown } | string | undefined;
+    if (typeof data === "string") return data;
+    if (typeof data?.message === "string") return data.message;
+    if (typeof data?.error === "string") return data.error;
+    if (parsed.status !== undefined) return `The provider answered with status ${String(parsed.status)}.`;
+  } catch {
+    // not JSON
+  }
+  return null;
+}
+
+export function errorMessage(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  if (code === "SIGN_DECLINED" || code === 2) return "The transaction was not signed: the wallet declined.";
+  if (code === "MISSING_SIGNATURES") return "The wallet did not sign for every key the transaction needs.";
+  const info = (error as { info?: unknown } | null)?.info;
+  if (typeof info === "string" && info) return info; // CIP-30 errors
+  const text =
+    error instanceof Error ? error.message : typeof error === "string" ? error : null;
+  if (text) return fromJsonText(text) ?? text;
+  return "Something went wrong.";
+}
+
+/**
+ * Sign with the wallet, submit through the builder's provider, and wait until
+ * the transaction is in a block. `onPhase` hears every step.
+ */
+export async function signSubmitAwait(
+  built: BuiltTx,
+  wallet: BrowserWallet,
+  onPhase: (phase: TxPhase) => void,
+): Promise<void> {
+  onPhase({ step: "signing" });
+  await built.sign({ signers: [wallet] });
+  onPhase({ step: "submitting" });
+  await built.submit();
+  const hash = built.txHash;
+  onPhase({ step: "confirming", hash });
+  try {
+    await built.awaitInclusion({ timeoutMs: 300_000, pollMs: 5_000 });
+    onPhase({ step: "confirmed", hash });
+  } catch {
+    onPhase({ step: "unconfirmed", hash });
+  }
+}

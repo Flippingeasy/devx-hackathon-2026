@@ -1,0 +1,12 @@
+{
+  "network": "preprod",
+  "engine": {
+    "address": "",
+    "scriptHash": ""
+  },
+  "settings": {
+    "policyId": "",
+    "tokenName": "",
+    "address": ""
+  }
+}

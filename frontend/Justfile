@@ -1,0 +1,23 @@
+# Frontend: a Vite + React app for the incentive campaign engine on preprod.
+# Part of devx-hackathon-2026. Settings live in .env (see .env.example); with
+# none, the app reads preprod through public Koios.
+
+# Install dependencies when node_modules is missing or package.json changed.
+_install:
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+# Type-check and build the static site into dist/.
+build: _install
+    @npm run --silent build
+
+# Unit tests: datum decoding, Merkle proofs, bitmaps, epoch files, vesting maths.
+test: _install
+    @npm run --silent test
+
+# Serve the app on port 5173 of every interface: http://localhost:5173, or this
+# machine's host name from another one (list it in DEV_ALLOWED_HOSTS first).
+dev: _install
+    npx vite --host 0.0.0.0 --port 5173 --strictPort
+
+clean:
+    @rm -rf node_modules dist
