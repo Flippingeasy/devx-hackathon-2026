@@ -2,7 +2,7 @@ import { buildEpoch, epochToJson } from "devx-hackathon-2026-off-chain";
 import { describe, expect, it } from "vitest";
 
 import { EpochFileError, parseEpochFile } from "./epochs";
-import { OWNER, OWNER_KEY } from "./testing";
+import { OWNER, OWNER_KEY, TERMS_HASH } from "./testing";
 
 const KEY = "a1".repeat(28);
 
@@ -25,6 +25,19 @@ describe("epoch files", () => {
       [1, OWNER_KEY, 750n],
     ]);
     expect(file.shards[0].root).toBe(epoch.shards[0].root);
+    expect(file.terms).toBeUndefined();
+  });
+
+  it("reads the terms hash an epoch file records", () => {
+    const epoch = buildEpoch({
+      campaign: "c1".repeat(28),
+      epoch: 0,
+      terms: TERMS_HASH.toUpperCase(),
+      allocations: [{ beneficiary: { kind: "key", hash: KEY }, amount: 5n }],
+    });
+    expect(parseEpochFile(epochToJson(epoch), "e.json").terms).toBe(TERMS_HASH);
+    const text = epochToJson(epoch).replace(TERMS_HASH, "abc");
+    expect(() => parseEpochFile(text, "e.json")).toThrow(/terms/);
   });
 
   it("names the file and the place of a mistake", () => {

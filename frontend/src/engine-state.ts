@@ -4,7 +4,8 @@
 // Anyone can send a UTxO with any datum to a script address, so a UTxO only
 // counts when it holds its engine token: a campaign UTxO the campaign NFT
 // (#00 ‖ id) and a shard UTxO its shard token (#01 ‖ campaign id), both under
-// the engine policy. The engine mints those only in its own transactions.
+// the engine policy. The engine mints those only in its own transactions. The
+// engine's reference script also sits at its address, without a datum.
 
 import type { UTxO } from "@meshsdk/core";
 import {
@@ -13,6 +14,7 @@ import {
   decodeSettings,
   engineDatumFromCbor,
   findSettingsUtxo,
+  type OutRef,
   type PlutusAddress,
   type SettingsState,
   type ShardDatum,
@@ -75,8 +77,10 @@ export type CampaignView = {
 
 export type EngineSnapshot = {
   campaigns: CampaignView[];
-  /** UTxOs at the engine address that are not genuine campaign or shard UTxOs. */
+  /** UTxOs at the engine address that are not genuine campaign or shard UTxOs, nor the reference script. */
   ignored: number;
+  /** Whether the engine's reference script, as the deployment names it, is at the engine address. */
+  referenceScript: boolean;
 };
 
 export function quantityOf(utxo: UTxO, unit: string): bigint {
@@ -118,12 +122,25 @@ export function ledgerOf(
 }
 
 /** Group the UTxOs at the engine address into campaigns. Pure. */
-export function groupEngineUtxos(utxos: UTxO[], scriptHash: string): EngineSnapshot {
+export function groupEngineUtxos(
+  utxos: UTxO[],
+  scriptHash: string,
+  referenceScript: OutRef | null = null,
+): EngineSnapshot {
   const campaigns = new Map<string, { utxo: UTxO; datum: CampaignDatum }>();
   const shards = new Map<string, ShardView[]>();
   let ignored = 0;
+  let sawReference = false;
 
   for (const utxo of utxos) {
+    if (
+      referenceScript &&
+      utxo.input.txHash.toLowerCase() === referenceScript.txHash.toLowerCase() &&
+      utxo.input.outputIndex === referenceScript.outputIndex
+    ) {
+      sawReference = true;
+      continue;
+    }
     try {
       const cbor = utxo.output.plutusData;
       if (!cbor) throw new Error("no inline datum");
@@ -188,12 +205,12 @@ export function groupEngineUtxos(utxos: UTxO[], scriptHash: string): EngineSnaps
   views.sort(
     (a, b) => Number(b.utxo !== null) - Number(a.utxo !== null) || b.claimDeadline - a.claimDeadline,
   );
-  return { campaigns: views, ignored };
+  return { campaigns: views, ignored, referenceScript: sawReference };
 }
 
 export async function loadEngine(provider: ChainProvider, deployment: Deployment): Promise<EngineSnapshot> {
   const utxos = await provider.fetchAddressUTxOs(deployment.engine.address);
-  return groupEngineUtxos(utxos, deployment.engine.scriptHash);
+  return groupEngineUtxos(utxos, deployment.engine.scriptHash, deployment.engine.referenceScript);
 }
 
 export type SettingsSnapshot = { utxo: UTxO; state: SettingsState };

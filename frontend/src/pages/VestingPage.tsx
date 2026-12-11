@@ -13,46 +13,49 @@ import {
   useBeneficiary,
   When,
 } from "../components";
-import { assetLabel, isAda } from "../format";
+import { assetLabel, formatAda, isAda } from "../format";
 import { useAsync, useNow } from "../hooks";
 import { sameCredential } from "../plutus";
 import { useApp } from "../state";
 import { errorMessage, isBusy, signSubmitAwait, type TxPhase } from "../tx";
 import {
   buildWithdrawal,
+  loadMinAdaParams,
   loadVestingPositions,
+  type MinAdaParams,
+  positionAt,
   progressAt,
-  scheduleAt,
   VESTING_ADDRESS,
-  type VestingPosition,
+  type VestingUtxo,
+  withdrawnOf,
 } from "../vesting";
 
-function positionKey(position: VestingPosition): string {
-  return `${position.utxo.input.txHash}#${position.utxo.input.outputIndex}`;
+function positionKey(vesting: VestingUtxo): string {
+  return `${vesting.utxo.input.txHash}#${vesting.utxo.input.outputIndex}`;
 }
 
 function PositionCard(props: {
-  position: VestingPosition;
+  vesting: VestingUtxo;
   now: number;
+  params: MinAdaParams | undefined;
   canWithdraw: boolean;
   phase: TxPhase | undefined;
   onWithdraw: () => void;
 }) {
-  const { position, now, canWithdraw, phase, onWithdraw } = props;
-  const { datum } = position;
-  const schedule = scheduleAt(position, now);
+  const { vesting, now, params, canWithdraw, phase, onWithdraw } = props;
+  const { datum } = vesting;
+  const position = positionAt(vesting, now, params);
   const progress = progressAt(datum, now);
-  const withdrawable = schedule.some((a) => a.withdrawable > 0n);
-  const title = schedule.map((a) => assetLabel(a.policyId, a.assetName)).join(" + ") || "Vesting";
+  const withdrawable = position.assets.some((a) => a.withdrawable > 0n);
+  const title = position.assets.map((a) => assetLabel(a.policyId, a.assetName)).join(" + ") || "Vesting";
   const started = now >= datum.startTime;
-  const done = now >= datum.endTime;
 
   return (
     <Card
       className="position"
       title={title}
       actions={
-        done ? (
+        position.fullyVested ? (
           <Badge tone="good">Fully vested</Badge>
         ) : started ? (
           <Badge tone="info">{Math.floor(progress * 100)}% vested</Badge>
@@ -61,7 +64,13 @@ function PositionCard(props: {
         )
       }
     >
-      <div className="progress" role="progressbar" aria-valuenow={Math.round(progress * 100)} aria-valuemin={0} aria-valuemax={100}>
+      <div
+        className="progress"
+        role="progressbar"
+        aria-valuenow={Math.round(progress * 100)}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
         <div className="progress-bar" style={{ width: `${progress * 100}%` }} />
       </div>
       <div className="schedule muted small">
@@ -72,7 +81,7 @@ function PositionCard(props: {
           until <When ms={datum.endTime} now={now} />
         </span>
       </div>
-      {schedule.map((a) => (
+      {position.assets.map((a) => (
         <div className="stats" key={`${a.policyId}.${a.assetName}`}>
           <Stat label="Total">
             <Amount value={a.total} policy={a.policyId} name={a.assetName} />
@@ -81,13 +90,13 @@ function PositionCard(props: {
             <Amount value={a.vested} policy={a.policyId} name={a.assetName} />
           </Stat>
           <Stat label="Withdrawn">
-            <Amount value={a.withdrawn} policy={a.policyId} name={a.assetName} />
+            <Amount value={withdrawnOf(a)} policy={a.policyId} name={a.assetName} />
           </Stat>
           <Stat
             label="Withdrawable now"
             hint={
-              isAda(a.policyId, a.assetName) && !done
-                ? "While anything is still vesting, the position keeps at least 1.5 ADA"
+              isAda(a.policyId, a.assetName) && position.minLovelace > 0n
+                ? `While anything is still vesting, the position keeps at least ${formatAda(position.minLovelace)} ADA`
                 : undefined
             }
           >
@@ -96,7 +105,7 @@ function PositionCard(props: {
             </strong>
           </Stat>
           <Stat label="Still vesting">
-            <Amount value={a.unvested} policy={a.policyId} name={a.assetName} />
+            <Amount value={a.locked} policy={a.policyId} name={a.assetName} />
           </Stat>
         </div>
       ))}
@@ -105,7 +114,12 @@ function PositionCard(props: {
         take back whatever is still here.
       </p>
       <div className="actions">
-        <button type="button" className="primary" disabled={!canWithdraw || !withdrawable || (phase && isBusy(phase))} onClick={onWithdraw}>
+        <button
+          type="button"
+          className="primary"
+          disabled={!canWithdraw || !withdrawable || (phase !== undefined && isBusy(phase))}
+          onClick={onWithdraw}
+        >
           Withdraw
         </button>
         {!canWithdraw && <span className="muted small">Connect the beneficiary's wallet to withdraw.</span>}
@@ -127,14 +141,16 @@ export function VestingPage() {
     async () => (provider ? loadVestingPositions(provider, beneficiary.credentials) : []),
     [provider, credentialKey, version],
   );
+  // Sizes what a partial withdrawal leaves behind; until it loads, the library's default.
+  const params = useAsync(async () => (provider ? loadMinAdaParams(provider) : undefined), [provider]);
 
-  const withdraw = async (position: VestingPosition) => {
+  const withdraw = async (vesting: VestingUtxo) => {
     if (!provider || !wallet) return;
-    const key = positionKey(position);
+    const key = positionKey(vesting);
     const set = (phase: TxPhase) => setPhases((all) => ({ ...all, [key]: phase }));
     set({ step: "building" });
     try {
-      const built = await buildWithdrawal(provider, wallet.api, position);
+      const built = await buildWithdrawal(provider, wallet.api, vesting);
       await signSubmitAwait(built, wallet.api, set);
       app.refresh();
     } catch (error) {
@@ -174,18 +190,19 @@ export function VestingPage() {
         )}
       </Card>
 
-      {list.map((position) => (
+      {list.map((vesting) => (
         <PositionCard
-          key={positionKey(position)}
-          position={position}
+          key={positionKey(vesting)}
+          vesting={vesting}
           now={now}
+          params={params.data}
           canWithdraw={
             !!wallet &&
-            position.datum.beneficiary.kind === "key" &&
-            wallet.credentials.some((c) => sameCredential(c, position.datum.beneficiary))
+            vesting.datum.beneficiary.kind === "key" &&
+            wallet.credentials.some((c) => sameCredential(c, vesting.datum.beneficiary))
           }
-          phase={phases[positionKey(position)]}
-          onWithdraw={() => void withdraw(position)}
+          phase={phases[positionKey(vesting)]}
+          onWithdraw={() => void withdraw(vesting)}
         />
       ))}
     </div>

@@ -10,6 +10,7 @@ import {
   SHARD_UNIT,
   shardCbor,
   shardDatum,
+  TERMS_HASH,
   utxo,
 } from "./testing";
 
@@ -91,6 +92,26 @@ describe("grouping the engine address", () => {
     );
     expect(snapshot.campaigns).toHaveLength(0);
     expect(snapshot.ignored).toBe(4);
+    expect(snapshot.referenceScript).toBe(false);
+  });
+
+  it("tells the engine's reference script apart from other UTxOs without a datum", () => {
+    const utxos = [utxo(tx(5), 0, { lovelace: 20_000_000n }), utxo(tx(6), 0, { lovelace: 2_000_000n })];
+    const named = groupEngineUtxos(utxos, ENGINE_HASH, { txHash: tx(5).toUpperCase(), outputIndex: 0 });
+    expect(named.referenceScript).toBe(true);
+    expect(named.ignored).toBe(1);
+    // Another output of the same transaction is not the reference script.
+    const other = groupEngineUtxos(utxos, ENGINE_HASH, { txHash: tx(5), outputIndex: 1 });
+    expect(other.referenceScript).toBe(false);
+    expect(other.ignored).toBe(2);
+  });
+
+  it("reads the terms hash a campaign commits to", () => {
+    const snapshot = groupEngineUtxos(
+      [utxo(tx(1), 0, { lovelace: 2_000_000n, [NFT_UNIT]: 1n, [REWARD_UNIT]: 700n }, campaignCbor({ budget: 700n }))],
+      ENGINE_HASH,
+    );
+    expect(snapshot.campaigns[0].datum?.terms).toBe(TERMS_HASH);
   });
 
   it("shows a closed campaign through its remaining shards", () => {

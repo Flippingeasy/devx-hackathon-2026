@@ -1,6 +1,6 @@
 import type { BuiltTx } from "@meshsdk/core";
 import { depositFee, type EngineParams, MAX_FEE_BPS } from "devx-hackathon-2026-off-chain";
-import { type FormEvent, useState } from "react";
+import { type FormEvent, type ReactNode, useState } from "react";
 
 import {
   AddressLink,
@@ -12,6 +12,7 @@ import {
   Loading,
   Notice,
   Stat,
+  TermsDetails,
   TxStatus,
   When,
 } from "../components";
@@ -21,6 +22,7 @@ import { assetLabel, formatAda, formatAmount, formatDuration, isAda, parseAda, p
 import { useAsync, useNow } from "../hooks";
 import { bech32Of, type Credential, sameCredential } from "../plutus";
 import { useApp } from "../state";
+import { lookupTerms, termsPath, type TermsLookup } from "../terms";
 import { errorMessage, isBusy, signSubmitAwait, type TxPhase } from "../tx";
 
 /** What stops the app reading or building for the deployment, if anything. */
@@ -87,6 +89,53 @@ function ProtocolCard(props: {
         </p>
       )}
     </Card>
+  );
+}
+
+/** What the terms file published here says, against the hash the campaign commits to. */
+function termsBody(hash: string, result: TermsLookup | undefined, error: string | null): ReactNode {
+  if (error) return <p className="muted small">The terms file could not be fetched: {error}</p>;
+  if (!result) return <Loading>Looking for the terms file…</Loading>;
+  switch (result.status) {
+    case "verified":
+      return <TermsDetails terms={result.terms} />;
+    case "missing":
+      return (
+        <p className="muted small">
+          The terms file is not published here. It would be at <code>{termsPath(hash)}</code>.
+        </p>
+      );
+    case "mismatch":
+      return (
+        <Notice tone="bad">
+          <p>
+            The terms file published here does not hash to the campaign's value, so it is not the file the campaign
+            committed to. Nothing from it is shown.
+          </p>
+        </Notice>
+      );
+    case "unreadable":
+      return (
+        <Notice tone="warn">
+          <p>The terms file hashes to the campaign's value, but this app cannot read it: {result.reason}</p>
+        </Notice>
+      );
+    case "unreachable":
+      return <p className="muted small">The terms file could not be fetched: {result.reason}.</p>;
+  }
+}
+
+/** The terms a campaign commits to: always their hash, and the terms when their file is published here. */
+function TermsPanel({ hash }: { hash: string }) {
+  const lookup = useAsync(() => lookupTerms(hash), [hash]);
+  return (
+    <>
+      <h3>Terms</h3>
+      <p className="small">
+        Committed on chain: <Hash value={hash} keep={10} />
+      </p>
+      {termsBody(hash, lookup.data, lookup.error)}
+    </>
   );
 }
 
@@ -285,6 +334,8 @@ function CampaignCard(props: {
         )}
       </div>
 
+      {d && <TermsPanel hash={d.terms} />}
+
       <h3>Reconciliation</h3>
       <div className="ledger">
         <Stat label="Funded" hint="Unallocated budget plus every epoch still on chain">
@@ -417,6 +468,12 @@ export function CampaignsPage() {
           {snapshot?.campaigns.map((campaign) => (
             <CampaignCard key={campaign.id} campaign={campaign} now={now} params={params} act={act} phases={phases} />
           ))}
+          {snapshot?.referenceScript && (
+            <p className="muted small">
+              The engine address also holds the engine's reference script, which transactions use instead of carrying
+              the script themselves.
+            </p>
+          )}
           {snapshot && snapshot.ignored > 0 && (
             <p className="muted small">
               {snapshot.ignored} other UTxO{snapshot.ignored === 1 ? "" : "s"} at the engine address{" "}

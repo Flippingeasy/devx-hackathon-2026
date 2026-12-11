@@ -5,7 +5,7 @@
 
 import { buildTree, type ClaimItem, isClaimed, verify } from "devx-hackathon-2026-off-chain";
 
-import type { ShardView } from "./engine-state";
+import type { CampaignView, ShardView } from "./engine-state";
 import type { EpochFile, EpochLeaf, EpochShard } from "./epochs";
 import { type Credential, sameCredential } from "./plutus";
 
@@ -74,9 +74,23 @@ export type LeafRow = {
   onChain: ShardView | null;
 };
 
-/** Is the leaf's bit set? A leaf outside the shard's bitmap counts as unclaimable, not claimed. */
+/** Is the leaf's bit set? */
 function claimed(shard: ShardView, index: number): boolean {
-  return index < shard.datum.leaves && isClaimed(shard.datum.claimed, index);
+  return isClaimed(shard.datum.claimed, index);
+}
+
+/**
+ * An epoch file names the terms it was computed under; a campaign commits to
+ * its terms on chain. When both are known and differ, the file was not made
+ * under this campaign's terms. Null otherwise.
+ */
+export function termsMismatch(
+  file: EpochFile,
+  campaigns: CampaignView[],
+): { file: string; campaign: string } | null {
+  const onChain = campaigns.find((c) => c.id === file.campaign)?.datum?.terms;
+  if (file.terms === undefined || onChain === undefined || file.terms === onChain.toLowerCase()) return null;
+  return { file: file.terms, campaign: onChain.toLowerCase() };
 }
 
 function leafStatus(leaf: EpochLeaf, check: ShardCheck, now: number): LeafStatus {

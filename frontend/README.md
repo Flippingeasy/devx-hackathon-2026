@@ -95,27 +95,54 @@ that many leaves of one shard per transaction. The vesting address comes from
 ## Pages
 
 - **Campaigns**: every campaign at the engine address with its datum (budget,
-  reward asset, window, vesting, recovery grace, deadline, next epoch), its
-  epochs (root, total, remaining, claimed leaves, claimable at), the protocol
-  settings, and a reconciliation of funded, allocated, claimed and remaining
-  amounts as the datums track them, checked against what the UTxOs hold. The
-  min-ada locked with the UTxOs is shown apart, as deposits. Only UTxOs that
-  hold their engine token are shown. The funder can top up and close; the
-  funder or the guardian can veto an epoch in its challenge window; anyone can
-  return an epoch's unclaimed funds to the funder after the claim deadline.
+  reward asset, terms, window, vesting, recovery grace, deadline, next epoch),
+  its epochs (root, total, remaining, claimed leaves, claimable at), the
+  protocol settings, and a reconciliation of funded, allocated, claimed and
+  remaining amounts as the datums track them, checked against what the UTxOs
+  hold. The min-ada locked with the UTxOs is shown apart, as deposits. Only
+  UTxOs that hold their engine token are shown; the engine's reference script,
+  which also sits at the engine address, is named as such. The funder can top
+  up and close; the funder or the guardian can veto an epoch in its challenge
+  window; anyone can return an epoch's unclaimed funds to the funder after the
+  claim deadline.
 - **Claim**: loads epoch files, checks each against the root posted on chain,
   and lists the leaves of the connected wallet (or of an address you enter)
-  with their state, read from the shard's claimed-leaf bitmap. Claiming more
+  with their state, read from the shard's claimed-leaf bitmap. A file that
+  names other terms than its campaign commits to is flagged. Claiming more
   leaves than one transaction holds sends several transactions in turn, each
   signed in the wallet, and shows their progress.
 - **Vesting**: the positions at the vesting address whose beneficiary is the
-  wallet's key, with vested, withdrawn, withdrawable and still-vesting amounts.
-  **Withdraw** builds the library's `claimParts` transaction.
-- **Create campaign**: the reward asset, budget, challenge window, vesting
-  duration, recovery grace, claim deadline and operator, with the deposit fee
-  the engine charges: `ceil(amount × min(fee_bps, 1000) / 10000)`, from Settings.
+  wallet's key, with vested, withdrawn, withdrawable and still-vesting amounts,
+  as the off-chain library computes them. **Withdraw** builds the library's
+  `claimParts` transaction; a partial withdrawal leaves the continuing output
+  its own minimum ada, which its datum takes above the 1.5 ADA `claimParts`
+  assumes by default.
+- **Create campaign**: the reward asset, budget, terms, challenge window,
+  vesting duration, recovery grace, claim deadline and operator, with the
+  deposit fee the engine charges: `ceil(amount × min(fee_bps, 1000) / 10000)`,
+  from Settings.
 
 The read side works without a wallet; every transaction needs one, on preprod.
+
+## Campaign terms
+
+A campaign commits on chain to its terms: which asset's holders qualify, who
+never does, and how each epoch's budget is split (pro-rata to balance × time).
+Its datum holds only the blake2b-256 hash of the terms file, exactly as
+published; the format is in `spec/campaign-engine.md`, "Campaign terms".
+
+The app looks for a campaign's terms file at `public/terms/<hash>.json` and
+shows the terms only when the file's bytes hash to the campaign's value. Put
+the files there to publish them with the app; the off-chain CLI writes them to
+`off-chain/terms/<hash>.json` when it creates a campaign. Without a file the
+page says the terms are not published here; with a file that does not match it
+says so and shows nothing from it.
+
+On the Create page the funder states the terms (the qualifying asset's policy
+id and name in hex, a name, optional exclusions, the epoch length and snapshot
+cadence) or loads a terms file. The page shows the canonical text and its hash,
+and offers the file for download. The campaign stores only the hash, so the
+funder must publish that file, byte for byte.
 
 ## Epoch files
 
@@ -128,6 +155,7 @@ epoch of one campaign, as the library's `epochToJson` writes it:
 {
   "campaign": "<28-byte campaign id, hex>",
   "epoch": 0,
+  "terms": "<32-byte hash of the campaign's terms, hex>",
   "total": "1000000",
   "shards": [
     {
@@ -151,7 +179,9 @@ Amounts are decimal strings (JSON numbers also work). A leaf may also carry
 the beneficiary's `address`, and the epoch its `period` and `balanceDays`. A
 proof step's `left` is true when the sibling sits on the left. When a file
 holds every leaf of a shard, the app rebuilds the tree and compares it with the
-root and total on chain; otherwise it checks each leaf's proof.
+root and total on chain; otherwise it checks each leaf's proof. `terms`, when
+present, names the terms the epoch was computed under; a file whose `terms`
+differs from its campaign's on-chain hash gets a warning.
 
 ## Engine transactions
 

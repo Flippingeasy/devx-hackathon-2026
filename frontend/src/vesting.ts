@@ -1,49 +1,30 @@
 // Vesting positions at the ContractsLibrary linear vesting address, and the
 // withdrawal of their vested part with the library's `claimParts`. Every claim
 // from a campaign lands here as one position, with the claimant as beneficiary.
+// The off-chain library decodes positions and does their arithmetic.
 
+import { claimParts, type ClaimParams, type VestingDatum, vestingScriptAddress } from "@contracts-library/meshjs";
+import { type BrowserWallet, type BuiltTx, type Protocol, toMeshUtxo, TxBuilder, type UTxO } from "@meshsdk/core";
 import {
-  claimParts,
-  slotStart,
-  type VestingDatum,
-  vestedQuantity,
-  vestingScriptAddress,
-} from "@contracts-library/meshjs";
-import { type BrowserWallet, type BuiltTx, TxBuilder, type UTxO } from "@meshsdk/core";
+  readVestingPosition,
+  type VestingAmounts,
+  vestingDatumFromCbor,
+  type VestingPosition,
+} from "devx-hackathon-2026-off-chain";
 
 import { type ChainProvider, chainTime, NETWORK, NETWORK_ID } from "./chain";
-import { decodeVestingDatum } from "./datum";
-import { assetUnit, isAda } from "./format";
 import { type Credential, sameCredential } from "./plutus";
-import { quantityOf } from "./engine-state";
+
+export type { VestingAmounts, VestingPosition };
 
 /** The library's vesting script address: no stake credential, as the engine pays it. */
 export const VESTING_ADDRESS = vestingScriptAddress(NETWORK_ID);
 
-/**
- * The ada a continuing vesting output keeps at least, as `claimParts` builds it
- * (its default `minUtxoLovelace`).
- */
-export const MIN_UTXO_LOVELACE = 1_500_000n;
+/** What sizes a continuing vesting output's minimum ada. */
+export type MinAdaParams = Pick<Protocol, "coinsPerUtxoSize">;
 
-export type VestingPosition = { utxo: UTxO; datum: VestingDatum };
-
-export type AssetSchedule = {
-  policyId: string;
-  assetName: string;
-  /** Vested over the whole schedule. */
-  total: bigint;
-  /** Vested by now. */
-  vested: bigint;
-  /** Not vested yet. */
-  unvested: bigint;
-  /** Held by the UTxO now. */
-  locked: bigint;
-  /** Withdrawn so far. */
-  withdrawn: bigint;
-  /** What a withdrawal now would pay out. */
-  withdrawable: bigint;
-};
+/** A vesting UTxO and its datum. What it can pay out depends on the time: see `positionAt`. */
+export type VestingUtxo = { utxo: UTxO; datum: VestingDatum };
 
 /** Share of the schedule elapsed at `now`, from 0 to 1. */
 export function progressAt(datum: VestingDatum, now: number): number {
@@ -52,69 +33,86 @@ export function progressAt(datum: VestingDatum, now: number): number {
   return (now - datum.startTime) / (datum.endTime - datum.startTime);
 }
 
-/**
- * Each asset's amounts at `now`. A withdrawal leaves `total − vested` behind,
- * with ada floored to MIN_UTXO_LOVELACE while anything is still locked, as
- * `claimParts` does; the rest of what the UTxO holds is paid out.
- */
-export function scheduleAt(position: VestingPosition, now: number): AssetSchedule[] {
-  const { datum, utxo } = position;
-  const stillLocked = datum.vesting.some(
-    (a) => a.total - vestedQuantity(a.total, datum.startTime, datum.endTime, now) > 0n,
-  );
-  return datum.vesting.map((asset) => {
-    const vested = vestedQuantity(asset.total, datum.startTime, datum.endTime, now);
-    const unvested = asset.total - vested;
-    const locked = quantityOf(utxo, assetUnit(asset.policyId, asset.assetName));
-    let keep = unvested;
-    if (isAda(asset.policyId, asset.assetName) && stillLocked && keep < MIN_UTXO_LOVELACE) {
-      keep = MIN_UTXO_LOVELACE;
-    }
-    const withdrawn = asset.total > locked ? asset.total - locked : 0n;
-    const withdrawable = locked > keep ? locked - keep : 0n;
-    return { ...asset, vested, unvested, locked, withdrawn, withdrawable };
-  });
+/** Withdrawn so far: what the schedule granted less what the position still holds. */
+export function withdrawnOf(amounts: VestingAmounts): bigint {
+  return amounts.total > amounts.held ? amounts.total - amounts.held : 0n;
 }
 
-/** Positions at the vesting address whose beneficiary is one of `beneficiaries`. */
-export async function loadVestingPositions(
-  provider: ChainProvider,
-  beneficiaries: Credential[],
-): Promise<VestingPosition[]> {
-  if (beneficiaries.length === 0) return [];
-  const utxos = await provider.fetchAddressUTxOs(VESTING_ADDRESS);
-  const positions: VestingPosition[] = [];
+/**
+ * The UTxOs among `utxos` that are vesting positions of one of `beneficiaries`,
+ * soonest to finish vesting first. Others' positions, and outputs that are not
+ * positions with a readable schedule, are passed over.
+ */
+export function vestingUtxosFor(utxos: UTxO[], beneficiaries: Credential[]): VestingUtxo[] {
+  const mine: VestingUtxo[] = [];
   for (const utxo of utxos) {
     if (!utxo.output.plutusData) continue;
     let datum: VestingDatum;
     try {
-      datum = decodeVestingDatum(utxo.output.plutusData);
+      datum = vestingDatumFromCbor(utxo.output.plutusData);
     } catch {
-      continue; // someone else's malformed lock
+      continue;
     }
-    if (beneficiaries.some((b) => sameCredential(b, datum.beneficiary))) positions.push({ utxo, datum });
+    if (datum.startTime >= datum.endTime) continue;
+    if (beneficiaries.some((b) => sameCredential(b, datum.beneficiary))) mine.push({ utxo, datum });
   }
-  // Soonest to finish vesting first.
-  return positions.sort((a, b) => a.datum.endTime - b.datum.endTime);
+  return mine.sort((a, b) => a.datum.endTime - b.datum.endTime);
+}
+
+/** The vesting positions of `beneficiaries`. */
+export async function loadVestingPositions(
+  provider: ChainProvider,
+  beneficiaries: Credential[],
+): Promise<VestingUtxo[]> {
+  if (beneficiaries.length === 0) return [];
+  return vestingUtxosFor(await provider.fetchAddressUTxOs(VESTING_ADDRESS), beneficiaries);
+}
+
+/** The protocol parameters that size a continuing output's minimum ada. */
+export async function loadMinAdaParams(provider: ChainProvider): Promise<MinAdaParams> {
+  return (await new TxBuilder({ network: NETWORK, provider }).chain()).params;
+}
+
+/**
+ * A position's amounts at `now`. With the protocol parameters, what a partial
+ * withdrawal leaves on the continuing output is its exact minimum ada;
+ * without them, the library's default.
+ */
+export function positionAt(vesting: VestingUtxo, now: number, params?: MinAdaParams): VestingPosition {
+  return readVestingPosition(vesting.utxo, now, params);
+}
+
+/**
+ * The `claimParts` input that withdraws what has vested from `validFrom`. The
+ * continuing output keeps the position's own minimum ada: the library's
+ * default, 1.5 ADA, is less than an output carrying the vesting datum needs.
+ */
+export function withdrawalParams(position: VestingPosition, validFrom: number): ClaimParams {
+  return {
+    vestingUtxo: toMeshUtxo(position.utxo),
+    datum: position.datum,
+    validFrom,
+    ...(position.minLovelace > 0n ? { minUtxoLovelace: position.minLovelace } : {}),
+  };
 }
 
 /**
  * Build the withdrawal of a position's vested part, valid from the chain's
- * current slot. The beneficiary's key must sign (the wallet does); what is
- * withdrawn goes to the wallet's change address.
+ * time. The beneficiary's key must sign (the wallet does); what is withdrawn
+ * goes to the wallet's change address.
  */
 export async function buildWithdrawal(
   provider: ChainProvider,
   wallet: BrowserWallet,
-  position: VestingPosition,
+  vesting: VestingUtxo,
 ): Promise<BuiltTx> {
-  if (position.datum.beneficiary.kind !== "key") {
+  if (vesting.datum.beneficiary.kind !== "key") {
     throw new Error("This position belongs to a script; withdraw it through that script.");
   }
   const builder = new TxBuilder({ network: NETWORK, provider });
-  const validFrom = slotStart(builder, await chainTime(provider));
-  return builder.build(
-    claimParts({ vestingUtxo: position.utxo, datum: position.datum, validFrom }),
-    { payer: wallet },
-  );
+  const [now, { params }] = await Promise.all([chainTime(provider), builder.chain()]);
+  // Measured at `now`; the builder starts the validity at or after it, when
+  // more has vested and less stays locked, so the minimum ada still suffices.
+  const position = readVestingPosition(vesting.utxo, now, params);
+  return builder.build(claimParts(withdrawalParams(position, now)), { payer: wallet });
 }
