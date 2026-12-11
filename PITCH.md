@@ -15,6 +15,7 @@ A funder locks a reward budget. Each epoch, an operator computes rewards off-cha
 The design has these properties:
 - **Solvent by construction.** Every node of the reward tree commits to the sums beneath it, so a shard funded with its root's total can pay every valid claim. Each leaf pays once.
 - **Optimistic but safe.** A pending root can never pay out. Every shard carries its own root, which designs out the stale-root bug found in Merkl's 2025 audit.
+- **Rules on chain.** Each campaign stores the hash of its published reward rules, so anyone with balance snapshots can recompute an epoch and hold the operator to them.
 - **Vesting by default.** Every reward vests, which turns the vesting period into an audit window against farming.
 - **Pluggable roles.** The funder, operator and guardian are each a credential: a key, a ContractsLibrary smart wallet or a DAO.
 
@@ -39,7 +40,7 @@ If all of PRIME's ₳27M for liquidity incentives ran through the engine over ei
 
 ## What we do not claim
 - Sybil-proof or farming-proof rewards. The engine only guarantees that splitting a position does not raise its reward.
-- An audit. ContractsLibrary itself is an unaudited preview.
+- An audit. An independent review found seven issues, all now fixed and kept as regression tests, but that is not an audit, and ContractsLibrary itself is an unaudited preview.
 - That we are the first such engine. We say the audit counted none and our searches found none.
 - Any revenue forecast beyond the arithmetic above.
 
