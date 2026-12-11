@@ -214,6 +214,9 @@ Everything in this repository was written during the hackathon, except:
   the [Aiken standard library](https://github.com/aiken-lang/stdlib) v4.0.0,
   [MeshJS](https://meshjs.dev) 2.0.1, [Yaci DevKit](https://devkit.yaci.xyz),
   Vite, React, Vitest and `@noble/hashes`.
+- **The frontend's look.** Its colours, type and layout conventions follow an
+  earlier, unrelated project of the team's. The stylesheet here was written
+  for this app, but the visual design is not new.
 - **Ideas.** The optimistic Merkle-root design follows
   [Merkl](https://docs.merkl.xyz/merkl-mechanisms/technical-overview). The gap
   comes from AlphaGrowth's audit.

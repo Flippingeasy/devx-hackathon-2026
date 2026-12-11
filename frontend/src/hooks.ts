@@ -37,12 +37,23 @@ export function useAsync<T>(load: () => Promise<T>, deps: DependencyList): Async
   return { ...state, reload };
 }
 
-/** The current time, updated every `intervalMs`. */
+/** The current time, updated every `intervalMs` while the page is visible. */
 export function useNow(intervalMs = 10_000): number {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
-    return () => window.clearInterval(timer);
+    let timer: number | undefined;
+    const run = () => {
+      window.clearInterval(timer);
+      if (document.hidden) return;
+      setNow(Date.now());
+      timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    };
+    run();
+    document.addEventListener("visibilitychange", run);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", run);
+    };
   }, [intervalMs]);
   return now;
 }

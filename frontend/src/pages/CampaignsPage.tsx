@@ -5,13 +5,17 @@ import { type FormEvent, type ReactNode, useState } from "react";
 import {
   AddressLink,
   Amount,
+  AmountFigure,
   Badge,
   Card,
   CredentialText,
+  Figure,
+  Figures,
   Hash,
+  KV,
   Loading,
   Notice,
-  Stat,
+  Row,
   TermsDetails,
   TxStatus,
   When,
@@ -64,29 +68,42 @@ function ProtocolCard(props: {
       title="Protocol settings"
       actions={params.paused ? <Badge tone="warn">Paused</Badge> : <Badge tone="good">Active</Badge>}
     >
-      <div className="stats">
-        <Stat label="Deposit fee" hint="Charged on every deposit into a campaign, rounded up">
+      <Figures>
+        <Figure
+          label="Deposit fee"
+          hint="Charged on every deposit into a campaign, rounded up"
+          extra={
+            params.feeBps > MAX_FEE_BPS && (
+              <span className="muted small">Settings asks more; the engine caps it.</span>
+            )
+          }
+        >
           {feePercent(params)}%
-          {params.feeBps > MAX_FEE_BPS && <span className="muted small"> (Settings asks more; the engine caps it)</span>}
-        </Stat>
-        <Stat label="Shortest challenge window">{formatDuration(params.minWindow)}</Stat>
-        <Stat label="Guardian" hint="May veto any epoch still in its challenge window">
+        </Figure>
+        <Figure label="Shortest challenge window">{formatDuration(params.minWindow)}</Figure>
+      </Figures>
+      <KV>
+        <Row label="Guardian" hint="May veto any epoch still in its challenge window">
           <CredentialText credential={params.guardian} />
-        </Stat>
-        <Stat label="Fee address">{feeAddress ? <AddressLink address={feeAddress} /> : "–"}</Stat>
-      </div>
+        </Row>
+        <Row label="Fee address">{feeAddress ? <AddressLink address={feeAddress} /> : "–"}</Row>
+      </KV>
       {params.paused && (
-        <p className="muted">
-          While paused, no campaign can be created or topped up and no epoch posted. Claims, vetoes and reclaims still
-          work.
-        </p>
+        <Notice tone="warn">
+          <p>
+            While paused, no campaign can be created or topped up and no epoch posted. Claims, vetoes and reclaims
+            still work.
+          </p>
+        </Notice>
       )}
       {pending && (
-        <p className="muted">
-          A change is pending: fee {feePercent(pending.params)}%, shortest window{" "}
-          {formatDuration(pending.params.minWindow)}
-          {pending.params.paused ? ", paused" : ""}. It can apply <When ms={pending.applyAfter} now={now} />.
-        </p>
+        <Notice tone="info">
+          <p>
+            A change is pending: fee {feePercent(pending.params)}%, shortest window{" "}
+            {formatDuration(pending.params.minWindow)}
+            {pending.params.paused ? ", paused" : ""}. It can apply <When ms={pending.applyAfter} now={now} />.
+          </p>
+        </Notice>
       )}
     </Card>
   );
@@ -159,29 +176,36 @@ function ShardRow(props: {
   return (
     <>
       <tr>
-        <td>{d.epoch}</td>
-        <td>{d.shard}</td>
-        <td>
+        <td data-label="Epoch">{d.epoch}</td>
+        <td data-label="Shard">{d.shard}</td>
+        <td data-label="Root">
           <Hash value={d.root} />
         </td>
-        <td className="num">
+        <td data-label="Total" className="num">
           <Amount value={d.total} policy={d.rewardPolicy} name={d.rewardName} />
         </td>
-        <td className="num">
+        <td data-label="Remaining" className="num">
           <Amount value={d.remaining} policy={d.rewardPolicy} name={d.rewardName} />
         </td>
-        <td className="num">
+        <td data-label="Claimed leaves" className="num">
           {shard.claimedLeaves} / {d.leaves}
         </td>
-        <td>
-          <When ms={d.claimableAt} now={now} />{" "}
-          {phase === "challenge" && <Badge tone="warn">Challenge window</Badge>}
-          {phase === "open" && <Badge tone="good">Claimable</Badge>}
-          {phase === "expired" && <Badge>Deadline passed</Badge>}
+        <td data-label="Claimable at">
+          <span className="cell-stack">
+            <When ms={d.claimableAt} now={now} />
+            {phase === "challenge" && <Badge tone="warn">Challenge window</Badge>}
+            {phase === "open" && <Badge tone="good">Claimable</Badge>}
+            {phase === "expired" && <Badge>Deadline passed</Badge>}
+          </span>
         </td>
         <td className="row-actions">
           {phase === "challenge" && vetoAs && engineActions.veto && canBuild && (
-            <button type="button" disabled={busy} onClick={() => act(key, () => buildVeto(engineContext, shard, vetoAs))}>
+            <button
+              type="button"
+              className="danger"
+              disabled={busy}
+              onClick={() => act(key, () => buildVeto(engineContext, shard, vetoAs))}
+            >
               Veto
             </button>
           )}
@@ -290,6 +314,7 @@ function CampaignCard(props: {
           {d && isOwner && engineActions.close && canBuild && (
             <button
               type="button"
+              className="danger"
               disabled={phases[closeKey] && isBusy(phases[closeKey])}
               onClick={() => act(closeKey, () => buildClose(engineContext, campaign))}
             >
@@ -304,8 +329,8 @@ function CampaignCard(props: {
       )}
       {phases[topUpKey] && <TxStatus phase={phases[topUpKey]} />}
       {phases[closeKey] && <TxStatus phase={phases[closeKey]} />}
-      <div className="stats">
-        <Stat label="Reward asset">
+      <KV split>
+        <Row label="Reward asset">
           {isAda(asset.policy, asset.name) ? (
             "ADA"
           ) : (
@@ -313,64 +338,66 @@ function CampaignCard(props: {
               {assetLabel(asset.policy, asset.name)} <Hash value={asset.policy} />
             </>
           )}
-        </Stat>
-        <Stat label="Unallocated budget">
+        </Row>
+        <Row label="Unallocated budget">
           {d ? <Amount value={d.budget} policy={asset.policy} name={asset.name} /> : "–"}
-        </Stat>
-        <Stat label="Challenge window">{d ? formatDuration(d.window) : "–"}</Stat>
-        <Stat label="Vesting">{d ? formatDuration(d.vestDuration) : "–"}</Stat>
-        <Stat label="Recovery grace">{d ? formatDuration(d.recoveryGrace) : "–"}</Stat>
-        <Stat label="Claim deadline">
+        </Row>
+        <Row label="Challenge window">{d ? formatDuration(d.window) : "–"}</Row>
+        <Row label="Vesting">{d ? formatDuration(d.vestDuration) : "–"}</Row>
+        <Row label="Recovery grace">{d ? formatDuration(d.recoveryGrace) : "–"}</Row>
+        <Row label="Claim deadline">
           <When ms={campaign.claimDeadline} now={now} />
-        </Stat>
-        <Stat label="Next epoch">{d ? d.nextEpoch : "–"}</Stat>
-        <Stat label="Funder">
+        </Row>
+        <Row label="Next epoch">{d ? d.nextEpoch : "–"}</Row>
+        <Row label="Funder">
           {owner ? <AddressLink address={owner} /> : <CredentialText credential={campaign.owner.payment} />}
-        </Stat>
+        </Row>
         {d && (
-          <Stat label="Operator">
+          <Row label="Operator">
             <CredentialText credential={d.operator} />
-          </Stat>
+          </Row>
         )}
-      </div>
+      </KV>
 
       {d && <TermsPanel hash={d.terms} />}
 
       <h3>Reconciliation</h3>
-      <div className="ledger">
-        <Stat label="Funded" hint="Unallocated budget plus every epoch still on chain">
-          <Amount value={l.funded} policy={asset.policy} name={asset.name} />
-        </Stat>
-        <Stat label="Allocated to epochs">
-          <Amount value={l.allocated} policy={asset.policy} name={asset.name} />
-        </Stat>
-        <Stat label="Claimed into vesting">
-          <Amount value={l.claimed} policy={asset.policy} name={asset.name} />
-        </Stat>
-        <Stat
+      <Figures>
+        <AmountFigure
+          label="Funded"
+          hint="Unallocated budget plus every epoch still on chain"
+          value={l.funded}
+          policy={asset.policy}
+          name={asset.name}
+        />
+        <AmountFigure label="Allocated to epochs" value={l.allocated} policy={asset.policy} name={asset.name} />
+        <AmountFigure label="Claimed into vesting" value={l.claimed} policy={asset.policy} name={asset.name} />
+        <AmountFigure
           label="Remaining"
           hint="Unclaimed in epochs plus unallocated budget, as the datums track it, against what the UTxOs hold"
-        >
-          <Amount value={l.owed} policy={asset.policy} name={asset.name} />{" "}
-          {l.covered ? <Badge tone="good">held</Badge> : <Badge tone="bad">short</Badge>}
-        </Stat>
-        <Stat
+          value={l.owed}
+          policy={asset.policy}
+          name={asset.name}
+          extra={l.covered ? <Badge tone="good">held</Badge> : <Badge tone="bad">short</Badge>}
+        />
+        <Figure
           label="Min-ada deposits"
+          unit="ADA"
           hint="Ada locked with the campaign and its epochs to meet the ledger's minimum; it returns to the funder at close, veto or reclaim"
         >
-          {formatAda(l.deposit)} ADA
-        </Stat>
-        <Stat label="Leaves claimed">
+          {formatAda(l.deposit)}
+        </Figure>
+        <Figure label="Leaves claimed">
           {campaign.claimedLeaves} / {campaign.totalLeaves}
-        </Stat>
-      </div>
+        </Figure>
+      </Figures>
 
       <h3>Epochs</h3>
       {campaign.shards.length === 0 ? (
         <p className="muted">No epoch posted yet.</p>
       ) : (
         <div className="table-wrap">
-          <table>
+          <table className="stack">
             <thead>
               <tr>
                 <th>Epoch</th>
@@ -459,11 +486,10 @@ export function CampaignsPage() {
           {engine.loading && !snapshot && <Loading>Reading campaigns…</Loading>}
           {engine.error && <Notice tone="bad">Could not read the engine address: {engine.error}</Notice>}
           {snapshot && snapshot.campaigns.length === 0 && !app.tipError && (
-            <Card title="No campaigns yet">
-              <p className="muted">
-                Nothing is locked at the engine address yet. <a href="#/create">Create a campaign</a> to start one.
-              </p>
-            </Card>
+            <section className="panel empty">
+              <strong>No campaigns yet</strong>
+              Nothing is locked at the engine address yet. <a href="#/create">Create a campaign</a> to start one.
+            </section>
           )}
           {snapshot?.campaigns.map((campaign) => (
             <CampaignCard key={campaign.id} campaign={campaign} now={now} params={params} act={act} phases={phases} />

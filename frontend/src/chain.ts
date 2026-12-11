@@ -4,6 +4,7 @@
 import { BlockfrostProvider, KoiosProvider } from "@meshsdk/core";
 
 import type { ConnectionSettings, ProviderKind } from "./config";
+import { guardProvider } from "./rate-limit";
 
 export const NETWORK = "preprod" as const;
 export const NETWORK_ID = 0;
@@ -38,7 +39,12 @@ export function koiosUrl(origin: string): string {
   return `${origin}/koios/api/v1`;
 }
 
+/** The provider the settings name, which stops asking for a while when it answers 429 (see rate-limit.ts). */
 export function createProvider(settings: ConnectionSettings): ChainProvider {
+  return guardProvider(newProvider(settings), settings.provider, PROVIDER_NAMES[settings.provider]);
+}
+
+function newProvider(settings: ConnectionSettings): ChainProvider {
   switch (settings.provider) {
     case "blockfrost": {
       const id = settings.blockfrostProjectId;

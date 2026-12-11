@@ -5,6 +5,7 @@ import { type ReactNode, useState } from "react";
 
 import { explorer } from "./chain";
 import {
+  amountParts,
   assetLabel,
   DURATION_UNITS,
   type DurationUnit,
@@ -20,34 +21,97 @@ import { useApp } from "./state";
 import { assetOf, durationOf, type Terms } from "./terms";
 import type { TxPhase } from "./tx";
 
+/**
+ * How a state reads: good (claimable, matches the chain) in green, waiting
+ * (a challenge window) in amber, wrong (vetoed, a mismatch) in red,
+ * informational in blue, and closed or neutral in grey.
+ */
 export type Tone = "neutral" | "good" | "warn" | "bad" | "info";
 
+/** A white panel with a heading, and actions on its right. */
 export function Card(props: { title: ReactNode; actions?: ReactNode; children: ReactNode; className?: string }) {
   return (
-    <section className={`card ${props.className ?? ""}`}>
-      <header className="card-head">
+    <section className={`panel ${props.className ?? ""}`}>
+      <header className="panel-head">
         <h2>{props.title}</h2>
-        {props.actions && <div className="card-actions">{props.actions}</div>}
+        {props.actions && <div className="panel-actions">{props.actions}</div>}
       </header>
       {props.children}
     </section>
   );
 }
 
+/** A status pill. */
 export function Badge({ tone = "neutral", children }: { tone?: Tone; children: ReactNode }) {
-  return <span className={`badge ${tone}`}>{children}</span>;
+  return <span className={`pill ${tone}`}>{children}</span>;
 }
 
 export function Notice({ tone = "info", children }: { tone?: Tone; children: ReactNode }) {
-  return <div className={`notice ${tone}`}>{children}</div>;
+  return (
+    <div className={`notice ${tone}`} role={tone === "bad" ? "alert" : undefined}>
+      {children}
+    </div>
+  );
 }
 
 export function Loading({ children = "Loading…" }: { children?: ReactNode }) {
-  return <p className="muted">{children}</p>;
+  return <p className="muted loading">{children}</p>;
 }
 
 export function Amount({ value, policy, name }: { value: bigint; policy: string; name: string }) {
   return <span className="amount">{formatAmount(value, policy, name)}</span>;
+}
+
+/** Key figures: big tabular numbers, each with its label under it. */
+export function Figures({ children }: { children: ReactNode }) {
+  return <div className="stats">{children}</div>;
+}
+
+export function Figure(props: { label: string; children: ReactNode; unit?: string; hint?: string; extra?: ReactNode }) {
+  // Long figures, such as ada with six decimals, are set smaller so the number keeps its unit beside it.
+  const length = (typeof props.children === "string" ? props.children.length : 0) + (props.unit?.length ?? 0);
+  const size = length >= 16 ? " longer" : length >= 12 ? " long" : "";
+  return (
+    <div className="stat" title={props.hint}>
+      <b className={`stat-value${size}`}>
+        {props.children}
+        {props.unit && <small> {props.unit}</small>}
+      </b>
+      <span className="stat-label">{props.label}</span>
+      {props.extra}
+    </div>
+  );
+}
+
+/** An amount as a key figure: the number large, its unit small. */
+export function AmountFigure(props: {
+  label: string;
+  value: bigint;
+  policy: string;
+  name: string;
+  hint?: string;
+  extra?: ReactNode;
+}) {
+  const { value, unit } = amountParts(props.value, props.policy, props.name);
+  return (
+    <Figure label={props.label} unit={unit} hint={props.hint} extra={props.extra}>
+      {value}
+    </Figure>
+  );
+}
+
+/** Label and value rows; `split` lays them out in two columns where there is room. */
+export function KV({ children, split = false }: { children: ReactNode; split?: boolean }) {
+  return <dl className={split ? "kv split" : "kv"}>{children}</dl>;
+}
+
+export function Row({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
+  return (
+    <div title={hint}>
+      <dt>{label}</dt>
+      <dd>{children}</dd>
+    </div>
+  );
 }
 
 /** A hash, shortened, that copies the whole value when clicked. */
@@ -95,17 +159,8 @@ export function CredentialText({ credential }: { credential: Credential }) {
 export function When({ ms, now }: { ms: number; now: number }) {
   return (
     <span title={new Date(ms).toISOString()}>
-      {formatDate(ms)} <span className="muted">({formatRelative(ms, now)})</span>
+      {formatDate(ms)} <span className="muted rel">({formatRelative(ms, now)})</span>
     </span>
-  );
-}
-
-export function Stat({ label, children, hint }: { label: string; children: ReactNode; hint?: string }) {
-  return (
-    <div className="stat" title={hint}>
-      <div className="stat-label">{label}</div>
-      <div className="stat-value">{children}</div>
-    </div>
   );
 }
 
@@ -121,24 +176,24 @@ export function TermsDetails({ terms }: { terms: Terms }) {
   const { policyId, assetName } = assetOf(terms);
   return (
     <>
-      <div className="stats">
-        <Stat label="Name">{terms.name}</Stat>
-        <Stat label="Qualifying asset" hint="Holding it is what qualifies for rewards">
+      <KV split>
+        <Row label="Name">{terms.name}</Row>
+        <Row label="Qualifying asset" hint="Holding it is what qualifies for rewards">
           {assetLabel(policyId, assetName)} <Hash value={policyId} />
-        </Stat>
-        <Stat label="Never qualify">
+        </Row>
+        <Row label="Never qualify">
           {terms.exclude.length === 0
             ? "nobody excluded"
             : terms.exclude.map((c) => (
-                <div key={`${c.kind}:${c.hash}`}>
+                <span className="cred" key={`${c.kind}:${c.hash}`}>
                   <CredentialText credential={c} />
-                </div>
+                </span>
               ))}
-        </Stat>
-        <Stat label="Epoch length">{termsDuration(terms.epoch)}</Stat>
-        <Stat label="Snapshots">{terms.snapshots === undefined ? "–" : `every ${termsDuration(terms.snapshots)}`}</Stat>
-      </div>
-      <p className="muted small">
+        </Row>
+        <Row label="Epoch length">{termsDuration(terms.epoch)}</Row>
+        <Row label="Snapshots">{terms.snapshots === undefined ? "–" : `every ${termsDuration(terms.snapshots)}`}</Row>
+      </KV>
+      <p className="muted small rule">
         Each epoch's budget is split pro-rata to balance × time: a holder's share is how much of the qualifying asset it
         held multiplied by how long it held it, over the same sum for every qualifying holder. Splitting a holding
         across wallets changes nothing but rounding.
@@ -152,14 +207,14 @@ export function TxStatus({ phase }: { phase: TxPhase }) {
     case "idle":
       return null;
     case "building":
-      return <p className="tx-status">Building the transaction…</p>;
+      return <p className="tx-status info">Building the transaction…</p>;
     case "signing":
-      return <p className="tx-status">Waiting for your wallet to sign…</p>;
+      return <p className="tx-status info">Waiting for your wallet to sign…</p>;
     case "submitting":
-      return <p className="tx-status">Submitting…</p>;
+      return <p className="tx-status info">Submitting…</p>;
     case "confirming":
       return (
-        <p className="tx-status">
+        <p className="tx-status info">
           Submitted <TxLink hash={phase.hash} />. Waiting for it to reach a block…
         </p>
       );
@@ -180,9 +235,16 @@ export function TxStatus({ phase }: { phase: TxPhase }) {
   }
 }
 
-export function Field(props: { label: string; hint?: ReactNode; error?: string | null; children: ReactNode }) {
+export function Field(props: {
+  label: string;
+  hint?: ReactNode;
+  error?: string | null;
+  children: ReactNode;
+  /** Take the form grid's whole width. */
+  wide?: boolean;
+}) {
   return (
-    <label className="field">
+    <label className={props.wide ? "field wide" : "field"}>
       <span className="field-label">{props.label}</span>
       {props.children}
       {props.error ? (
@@ -259,27 +321,29 @@ export function useBeneficiary(): { beneficiary: Beneficiary; picker: ReactNode 
 
   const picker = (
     <div className="lookup">
-      <span className="muted">
+      <p className="muted small">
         {parsed
           ? `Showing ${parsed.kind === "key" ? "key" : "script"} ${shortHex(parsed.hash, 6)}.`
           : wallet && !lookup.trim()
             ? `Showing ${wallet.name}: ${wallet.credentials.length} key${wallet.credentials.length === 1 ? "" : "s"}.`
             : "Connect a wallet, or enter an address or key hash."}
-      </span>
-      <input
-        type="text"
-        placeholder="addr_test1… or key hash"
-        value={lookup}
-        spellCheck={false}
-        onChange={(e) => setLookup(e.target.value)}
-        aria-label="Address or key hash"
-      />
-      {lookup.trim() && !parsed && <span className="field-error">Not a preprod address or key hash.</span>}
-      {lookup.trim() && (
-        <button type="button" className="link" onClick={() => setLookup("")}>
-          {wallet ? "Back to my wallet" : "Clear"}
-        </button>
-      )}
+      </p>
+      <div className="lookup-row">
+        <input
+          type="text"
+          placeholder="addr_test1… or key hash"
+          value={lookup}
+          spellCheck={false}
+          onChange={(e) => setLookup(e.target.value)}
+          aria-label="Address or key hash"
+        />
+        {lookup.trim() && (
+          <button type="button" className="link" onClick={() => setLookup("")}>
+            {wallet ? "Back to my wallet" : "Clear"}
+          </button>
+        )}
+      </div>
+      {lookup.trim() && !parsed && <p className="field-error">Not a preprod address or key hash.</p>}
     </div>
   );
   return { beneficiary, picker };

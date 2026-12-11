@@ -7,8 +7,9 @@ import {
   durationMs,
   Field,
   Hash,
+  KV,
   Notice,
-  Stat,
+  Row,
   TxStatus,
 } from "../components";
 import { buildCreateCampaign, type CreateCampaignRequest, ENGINE_STATUS, engineActions } from "../engine";
@@ -186,160 +187,170 @@ export function CreatePage() {
       <DeploymentNotice />
       {params?.paused && <Notice tone="warn">The protocol is paused: no campaign can be created until it resumes.</Notice>}
 
-      <form className="card form" onSubmit={(e) => void submit(e)}>
-        <h2>Reward</h2>
-        <div className="grid">
-          <Field label="Reward asset" error={assetError}>
-            <select
-              value={asset.kind === "token" ? asset.unit : asset.kind}
-              onChange={(e) => {
-                const value = e.target.value;
-                setAsset(value === "ada" || value === "other" ? { kind: value } : { kind: "token", unit: value });
-              }}
-            >
-              <option value="ada">ADA</option>
-              {tokens.map((t) => (
-                <option key={t.unit} value={t.unit}>
-                  {assetLabel(t.unit.slice(0, 56), t.unit.slice(56))} ({shortHex(t.unit.slice(0, 56), 4)}) –{" "}
-                  {groupDigits(BigInt(t.quantity))} in wallet
-                </option>
-              ))}
-              <option value="other">Another token…</option>
-            </select>
-          </Field>
-          <Field
-            label={`Budget${ada ? " (ADA)" : ""}`}
-            error={budgetError}
-            hint={
-              held !== null
-                ? `Your wallet holds ${groupDigits(BigInt(held))}.`
-                : ada
-                  ? "Up to six decimals."
-                  : "Whole units of the token."
-            }
-          >
-            <input
-              type="text"
-              inputMode="decimal"
-              placeholder={ada ? "1000" : "1000000"}
-              value={budgetText}
-              onChange={(e) => setBudgetText(e.target.value)}
-            />
-          </Field>
-          {asset.kind === "other" && (
-            <>
-              <Field label="Policy id">
-                <input
-                  type="text"
-                  spellCheck={false}
-                  placeholder="28 bytes of hex"
-                  value={otherPolicy}
-                  onChange={(e) => setOtherPolicy(e.target.value)}
-                />
-              </Field>
-              <Field
-                label="Asset name"
-                hint={otherName && rewardName ? `hex ${shortHex(rewardName, 8)}${hexToText(rewardName) ? ` = “${hexToText(rewardName)}”` : ""}` : "Hex, or plain text."}
+      <form className="form" onSubmit={(e) => void submit(e)}>
+        <section className="panel">
+          <h2>Reward</h2>
+          <div className="form-grid">
+            <Field label="Reward asset" error={assetError}>
+              <select
+                value={asset.kind === "token" ? asset.unit : asset.kind}
+                onChange={(e) => {
+                  const value = e.target.value;
+                  setAsset(value === "ada" || value === "other" ? { kind: value } : { kind: "token", unit: value });
+                }}
               >
-                <input type="text" spellCheck={false} value={otherName} onChange={(e) => setOtherName(e.target.value)} />
+                <option value="ada">ADA</option>
+                {tokens.map((t) => (
+                  <option key={t.unit} value={t.unit}>
+                    {assetLabel(t.unit.slice(0, 56), t.unit.slice(56))} ({shortHex(t.unit.slice(0, 56), 4)}) –{" "}
+                    {groupDigits(BigInt(t.quantity))} in wallet
+                  </option>
+                ))}
+                <option value="other">Another token…</option>
+              </select>
+            </Field>
+            <Field
+              label={`Budget${ada ? " (ADA)" : ""}`}
+              error={budgetError}
+              hint={
+                held !== null
+                  ? `Your wallet holds ${groupDigits(BigInt(held))}.`
+                  : ada
+                    ? "Up to six decimals."
+                    : "Whole units of the token."
+              }
+            >
+              <input
+                type="text"
+                inputMode="decimal"
+                placeholder={ada ? "1000" : "1000000"}
+                value={budgetText}
+                onChange={(e) => setBudgetText(e.target.value)}
+              />
+            </Field>
+            {asset.kind === "other" && (
+              <>
+                <Field label="Policy id">
+                  <input
+                    type="text"
+                    spellCheck={false}
+                    placeholder="28 bytes of hex"
+                    value={otherPolicy}
+                    onChange={(e) => setOtherPolicy(e.target.value)}
+                  />
+                </Field>
+                <Field
+                  label="Asset name"
+                  hint={otherName && rewardName ? `hex ${shortHex(rewardName, 8)}${hexToText(rewardName) ? ` = “${hexToText(rewardName)}”` : ""}` : "Hex, or plain text."}
+                >
+                  <input type="text" spellCheck={false} value={otherName} onChange={(e) => setOtherName(e.target.value)} />
+                </Field>
+              </>
+            )}
+          </div>
+        </section>
+
+        <section className="panel">
+          <TermsSection input={termsInput} onChange={setTermsInput} />
+        </section>
+
+        <section className="panel">
+          <h2>Schedule</h2>
+          <div className="form-grid">
+            <Field
+              label="Challenge window"
+              error={windowError}
+              hint="Each epoch waits this long before claims open; you or the guardian can veto it meanwhile."
+            >
+              <DurationInput value={challenge} onChange={setChallenge} />
+            </Field>
+            <Field label="Vesting duration" error={vestMs === null ? "Enter a duration." : null} hint="Each claim vests linearly over this time.">
+              <DurationInput value={vesting} onChange={setVesting} />
+            </Field>
+            <Field
+              label="Recovery grace"
+              error={graceMs === null ? "Enter a duration." : null}
+              hint="After vesting ends plus this, you may recover what a claimant never withdrew."
+            >
+              <DurationInput value={grace} onChange={setGrace} />
+            </Field>
+            <Field label="Claim deadline" error={deadlineError} hint="After it, unclaimed epoch funds can return to you.">
+              <input type="datetime-local" value={deadlineText} onChange={(e) => setDeadlineText(e.target.value)} />
+            </Field>
+          </div>
+        </section>
+
+        <section className="panel">
+          <h2>Operator</h2>
+          <div className="form-grid">
+            <Field label="Who posts epochs" error={operatorError}>
+              <select value={operatorMode} onChange={(e) => setOperatorMode(e.target.value as "wallet" | "other")}>
+                <option value="wallet">My wallet's key</option>
+                <option value="other">Another key or script</option>
+              </select>
+            </Field>
+            {operatorMode === "wallet" ? (
+              <Field label="Operator key hash">
+                <div className="readonly">{operator ? <Hash value={operator.hash} keep={10} /> : "Connect a wallet"}</div>
               </Field>
-            </>
+            ) : (
+              <Field label="Operator credential">
+                <div className="duration">
+                  <select value={operatorKind} onChange={(e) => setOperatorKind(e.target.value as Credential["kind"])}>
+                    <option value="key">Key</option>
+                    <option value="script">Script</option>
+                  </select>
+                  <input
+                    type="text"
+                    spellCheck={false}
+                    placeholder="28 bytes of hex"
+                    value={operatorHash}
+                    onChange={(e) => setOperatorHash(e.target.value)}
+                  />
+                </div>
+              </Field>
+            )}
+          </div>
+        </section>
+
+        <section className="panel">
+          <h2>Summary</h2>
+          <KV>
+            <Row label="Budget">{budget !== null && budget > 0n ? formatAmount(budget, rewardPolicy, rewardName) : "–"}</Row>
+            <Row label="Fee" hint="Paid to the protocol's fee address on every deposit, rounded up">
+              {fee !== null && params
+                ? `${formatAmount(fee, rewardPolicy, rewardName)} (${(Math.min(params.feeBps, MAX_FEE_BPS) / 100).toFixed(2)}%)`
+                : "–"}
+            </Row>
+            <Row
+              label="You deposit"
+              hint="Plus the campaign output's minimum ada, which returns to you when the campaign closes"
+            >
+              {fee !== null && budget !== null ? formatAmount(budget + fee, rewardPolicy, rewardName) : "–"}
+            </Row>
+            <Row label="Funder">{wallet ? "your wallet's change address" : "–"}</Row>
+            <Row label="Terms" hint="The hash of the terms file, which the campaign commits to">
+              {termsHash ? <Hash value={termsHash} /> : "–"}
+            </Row>
+          </KV>
+
+          <div className="actions">
+            <button type="submit" className="primary" disabled={!ready || !request || !engineContext || busy}>
+              Create campaign
+            </button>
+            {!wallet && <span className="muted small">Connect a wallet to fund the campaign.</span>}
+            {wallet && !termsHash && <span className="muted small">State the campaign's terms first.</span>}
+            {wallet && deployment.settingsReady && settings.data === null && (
+              <span className="muted small">The protocol settings were not found, so the fee is unknown.</span>
+            )}
+          </div>
+          <TxStatus phase={phase} />
+          {created && phase.step === "confirmed" && (
+            <p className="tx-status good">
+              Campaign <Hash value={created} /> is open. <a href="#/campaigns">See it on the Campaigns page.</a>
+            </p>
           )}
-        </div>
-
-        <TermsSection input={termsInput} onChange={setTermsInput} />
-
-        <h2>Schedule</h2>
-        <div className="grid">
-          <Field
-            label="Challenge window"
-            error={windowError}
-            hint="Each epoch waits this long before claims open; you or the guardian can veto it meanwhile."
-          >
-            <DurationInput value={challenge} onChange={setChallenge} />
-          </Field>
-          <Field label="Vesting duration" error={vestMs === null ? "Enter a duration." : null} hint="Each claim vests linearly over this time.">
-            <DurationInput value={vesting} onChange={setVesting} />
-          </Field>
-          <Field
-            label="Recovery grace"
-            error={graceMs === null ? "Enter a duration." : null}
-            hint="After vesting ends plus this, you may recover what a claimant never withdrew."
-          >
-            <DurationInput value={grace} onChange={setGrace} />
-          </Field>
-          <Field label="Claim deadline" error={deadlineError} hint="After it, unclaimed epoch funds can return to you.">
-            <input type="datetime-local" value={deadlineText} onChange={(e) => setDeadlineText(e.target.value)} />
-          </Field>
-        </div>
-
-        <h2>Operator</h2>
-        <div className="grid">
-          <Field label="Who posts epochs" error={operatorError}>
-            <select value={operatorMode} onChange={(e) => setOperatorMode(e.target.value as "wallet" | "other")}>
-              <option value="wallet">My wallet's key</option>
-              <option value="other">Another key or script</option>
-            </select>
-          </Field>
-          {operatorMode === "wallet" ? (
-            <Field label="Operator key hash">
-              <div className="readonly">{operator ? <Hash value={operator.hash} keep={10} /> : "Connect a wallet"}</div>
-            </Field>
-          ) : (
-            <Field label="Operator credential">
-              <div className="duration">
-                <select value={operatorKind} onChange={(e) => setOperatorKind(e.target.value as Credential["kind"])}>
-                  <option value="key">Key</option>
-                  <option value="script">Script</option>
-                </select>
-                <input
-                  type="text"
-                  spellCheck={false}
-                  placeholder="28 bytes of hex"
-                  value={operatorHash}
-                  onChange={(e) => setOperatorHash(e.target.value)}
-                />
-              </div>
-            </Field>
-          )}
-        </div>
-
-        <h2>Summary</h2>
-        <div className="stats">
-          <Stat label="Budget">{budget !== null && budget > 0n ? formatAmount(budget, rewardPolicy, rewardName) : "–"}</Stat>
-          <Stat label="Fee" hint="Paid to the protocol's fee address on every deposit, rounded up">
-            {fee !== null && params
-              ? `${formatAmount(fee, rewardPolicy, rewardName)} (${(Math.min(params.feeBps, MAX_FEE_BPS) / 100).toFixed(2)}%)`
-              : "–"}
-          </Stat>
-          <Stat
-            label="You deposit"
-            hint="Plus the campaign output's minimum ada, which returns to you when the campaign closes"
-          >
-            {fee !== null && budget !== null ? formatAmount(budget + fee, rewardPolicy, rewardName) : "–"}
-          </Stat>
-          <Stat label="Funder">{wallet ? "your wallet's change address" : "–"}</Stat>
-          <Stat label="Terms" hint="The hash of the terms file, which the campaign commits to">
-            {termsHash ? <Hash value={termsHash} /> : "–"}
-          </Stat>
-        </div>
-
-        <div className="actions">
-          <button type="submit" className="primary" disabled={!ready || !request || !engineContext || busy}>
-            Create campaign
-          </button>
-          {!wallet && <span className="muted small">Connect a wallet to fund the campaign.</span>}
-          {wallet && !termsHash && <span className="muted small">State the campaign's terms first.</span>}
-          {wallet && deployment.settingsReady && settings.data === null && (
-            <span className="muted small">The protocol settings were not found, so the fee is unknown.</span>
-          )}
-        </div>
-        <TxStatus phase={phase} />
-        {created && phase.step === "confirmed" && (
-          <p className="tx-status good">
-            Campaign <Hash value={created} /> is open. <a href="#/campaigns">See it on the Campaigns page.</a>
-          </p>
-        )}
+        </section>
       </form>
     </div>
   );

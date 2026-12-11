@@ -71,6 +71,16 @@ dev server at `/koios`. Koios therefore works with `just dev` (and
 `npx vite preview`), not from a plain static host. Blockfrost and Demeter work
 anywhere.
 
+Public Koios allows about 5,000 requests a day per IP address (here, the
+address of the machine running the dev server) and answers 429 beyond that. A
+Blockfrost or Demeter key, or a Koios token in `KOIOS_API_KEY`, is the way
+around that limit. The app keeps its own use low: it asks for the chain tip
+once a minute, and only while its tab is visible; it reads a page's data when
+you open the page, after a transaction, and when you come back to the tab after
+a minute or more. When a provider answers 429, the app says so and sends it
+nothing for two minutes, then twice as long after each further 429, up to an
+hour, before it tries again.
+
 `VITE_` values are built into the page, so anyone who can open the app can read
 them. Use preprod keys you are happy to expose that way.
 

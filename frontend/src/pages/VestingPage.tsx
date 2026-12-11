@@ -2,13 +2,13 @@ import { useState } from "react";
 
 import {
   AddressLink,
-  Amount,
+  AmountFigure,
   Badge,
   Card,
   CredentialText,
+  Figures,
   Loading,
   Notice,
-  Stat,
   TxStatus,
   useBeneficiary,
   When,
@@ -82,32 +82,23 @@ function PositionCard(props: {
         </span>
       </div>
       {position.assets.map((a) => (
-        <div className="stats" key={`${a.policyId}.${a.assetName}`}>
-          <Stat label="Total">
-            <Amount value={a.total} policy={a.policyId} name={a.assetName} />
-          </Stat>
-          <Stat label="Vested">
-            <Amount value={a.vested} policy={a.policyId} name={a.assetName} />
-          </Stat>
-          <Stat label="Withdrawn">
-            <Amount value={withdrawnOf(a)} policy={a.policyId} name={a.assetName} />
-          </Stat>
-          <Stat
+        <Figures key={`${a.policyId}.${a.assetName}`}>
+          <AmountFigure label="Total" value={a.total} policy={a.policyId} name={a.assetName} />
+          <AmountFigure label="Vested" value={a.vested} policy={a.policyId} name={a.assetName} />
+          <AmountFigure label="Withdrawn" value={withdrawnOf(a)} policy={a.policyId} name={a.assetName} />
+          <AmountFigure
             label="Withdrawable now"
             hint={
               isAda(a.policyId, a.assetName) && position.minLovelace > 0n
                 ? `While anything is still vesting, the position keeps at least ${formatAda(position.minLovelace)} ADA`
                 : undefined
             }
-          >
-            <strong>
-              <Amount value={a.withdrawable} policy={a.policyId} name={a.assetName} />
-            </strong>
-          </Stat>
-          <Stat label="Still vesting">
-            <Amount value={a.locked} policy={a.policyId} name={a.assetName} />
-          </Stat>
-        </div>
+            value={a.withdrawable}
+            policy={a.policyId}
+            name={a.assetName}
+          />
+          <AmountFigure label="Still vesting" value={a.locked} policy={a.policyId} name={a.assetName} />
+        </Figures>
       ))}
       <p className="muted small">
         After <When ms={datum.recoveryTime} now={now} /> the locker (<CredentialText credential={datum.locker} />) may
@@ -116,7 +107,6 @@ function PositionCard(props: {
       <div className="actions">
         <button
           type="button"
-          className="primary"
           disabled={!canWithdraw || !withdrawable || (phase !== undefined && isBusy(phase))}
           onClick={onWithdraw}
         >

@@ -17,7 +17,11 @@ import { type ConnectionSettings, loadConnection, readStored, saveConnection, wr
 import { DEPLOYMENT, type DeploymentStatus } from "./deployment";
 import type { EngineContext } from "./engine";
 import type { Credential } from "./plutus";
+import { onRateLimitChange, type RateLimit, rateLimitOf } from "./rate-limit";
 import { errorMessage } from "./tx";
+
+/** How often to ask for the chain tip while the page is visible. */
+const TIP_EVERY_MS = 60_000;
 
 export type ConnectedWallet = {
   id: string;
@@ -36,6 +40,8 @@ type AppState = {
   updateConnection: (next: ConnectionSettings | null) => void;
   provider: ChainProvider | null;
   providerError: string | null;
+  /** Set while the provider's rate limit holds: from its 429 until it answers again. */
+  rateLimit: RateLimit | null;
   tip: Tip | null;
   tipError: string | null;
   deployment: DeploymentStatus;
@@ -111,28 +117,72 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   // Follow the tip: it shows the connection works, and it is the chain's clock.
+  // Ask once a minute while the page is visible and not at all while it is
+  // hidden; while the provider's rate limit holds, ask only once it ends.
   useEffect(() => {
     setTip(null);
     setTipError(null);
     if (!provider) return;
     let stopped = false;
+    let timer: number | undefined;
+    let asked = 0; // when the tip was last asked for
+    let hiddenAt: number | null = document.hidden ? Date.now() : null;
+
+    const schedule = (ms: number) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => void poll(), Math.max(ms, 0));
+    };
     const poll = async () => {
+      if (stopped || document.hidden) return; // coming back to the page asks again
+      asked = Date.now();
       try {
         const next = await fetchTip(provider);
-        if (!stopped) {
-          setTip(next);
-          setTipError(null);
-        }
+        if (stopped) return;
+        setTip(next);
+        setTipError(null);
       } catch (error) {
-        if (!stopped) setTipError(errorMessage(error));
+        if (stopped) return;
+        setTipError(errorMessage(error));
       }
+      const limit = rateLimitOf(provider);
+      schedule(Math.max(TIP_EVERY_MS, limit ? limit.until - Date.now() : 0));
     };
+    const onVisibility = () => {
+      if (document.hidden) {
+        hiddenAt = Date.now();
+        window.clearTimeout(timer);
+        return;
+      }
+      const away = hiddenAt === null ? 0 : Date.now() - hiddenAt;
+      hiddenAt = null;
+      const due = Math.max(asked + TIP_EVERY_MS, rateLimitOf(provider)?.until ?? 0) - Date.now();
+      if (due > 0) {
+        schedule(due);
+        return;
+      }
+      void poll();
+      // Away for a minute or more: read the open page's data again too, once.
+      if (away >= TIP_EVERY_MS) setVersion((v) => v + 1);
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     void poll();
-    const timer = window.setInterval(poll, 20_000);
     return () => {
       stopped = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
+  }, [provider]);
+
+  // Hear when the provider's rate limit starts or ends; once it ends, read the open page again.
+  const [rateLimit, setRateLimit] = useState<RateLimit | null>(null);
+  useEffect(() => {
+    setRateLimit(null);
+    if (!provider) return;
+    return onRateLimitChange(provider, () => {
+      const next = rateLimitOf(provider);
+      setRateLimit(next);
+      if (!next) setVersion((v) => v + 1);
+    });
   }, [provider]);
 
   const connectWallet = useCallback(async (id: string) => {
@@ -200,6 +250,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     updateConnection,
     provider,
     providerError,
+    rateLimit,
     tip,
     tipError,
     deployment: DEPLOYMENT,

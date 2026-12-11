@@ -84,7 +84,7 @@ export function TermsSection({ input, onChange }: { input: TermsInput; onChange:
       </fieldset>
 
       {input.mode === "write" ? (
-        <div className="grid">
+        <div className="form-grid">
           <Field label="Name" hint="What the campaign rewards, for people to read.">
             <input type="text" value={input.form.name} onChange={(e) => setForm({ name: e.target.value })} />
           </Field>
@@ -117,6 +117,7 @@ export function TermsSection({ input, onChange }: { input: TermsInput; onChange:
           </Field>
           <Field
             label="Never qualify (optional)"
+            wide
             hint="One per line: an address, key:HASH or script:HASH, such as a pool script holding the asset for others."
           >
             <textarea
@@ -129,7 +130,7 @@ export function TermsSection({ input, onChange }: { input: TermsInput; onChange:
         </div>
       ) : (
         <div className="inline-form">
-          <label className="button secondary">
+          <label className="button">
             Open terms file…
             <input
               type="file"

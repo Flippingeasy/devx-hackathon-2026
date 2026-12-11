@@ -8,6 +8,7 @@ import type { BuiltTx } from "@meshsdk/core";
 import { batchCount, indexShards, type LeafRow, nextBatch } from "./claims";
 import { buildClaim, type EngineContext, MAX_CLAIMS_PER_TX } from "./engine";
 import { loadEngine } from "./engine-state";
+import { RateLimitError } from "./rate-limit";
 import { errorMessage, signSubmitAwait, type TxPhase } from "./tx";
 
 export type ClaimProgress = {
@@ -30,22 +31,26 @@ const refOf = (u: { txHash: string; outputIndex: number }) => `${u.txHash}#${u.o
 /**
  * Wait until the provider shows the transaction's outputs at the engine address
  * and the wallet no longer lists the UTxOs it spent, so the next batch is built
- * from the chain as it now is. Gives up quietly after `timeoutMs`.
+ * from the chain as it now is. Gives up quietly after `timeoutMs`, and at once
+ * when the provider's rate limit is reached.
  */
 async function settle(ctx: EngineContext, built: BuiltTx, timeoutMs = 120_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   const spent = new Set(built.inputs.map(refOf));
   while (Date.now() < deadline) {
-    const utxos = await ctx.provider.fetchAddressUTxOs(ctx.deployment.engine.address).catch(() => []);
+    const utxos = await ctx.provider.fetchAddressUTxOs(ctx.deployment.engine.address).catch((error: unknown) => {
+      if (error instanceof RateLimitError) throw error;
+      return [];
+    });
     const shown = utxos.some((u) => u.input.txHash === built.txHash);
     const stale = utxos.some((u) => spent.has(refOf(u.input)));
     if (shown && !stale) break;
-    await wait(3_000);
+    await wait(5_000);
   }
   while (Date.now() < deadline) {
     const mine = await ctx.wallet.getUtxos().catch(() => []);
     if (!mine.some((u) => spent.has(refOf(u.input)))) break;
-    await wait(3_000);
+    await wait(5_000);
   }
 }
 

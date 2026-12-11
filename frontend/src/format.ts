@@ -61,10 +61,16 @@ export function assetLabel(policyId: string, assetName: string): string {
   return hexToText(assetName) ?? (assetName ? shortHex(assetName, 6) : shortHex(policyId, 6));
 }
 
-export function formatAmount(quantity: bigint, policyId: string, assetName: string): string {
+/** An amount as its number and its unit, so the number can be shown large. */
+export function amountParts(quantity: bigint, policyId: string, assetName: string): { value: string; unit: string } {
   return isAda(policyId, assetName)
-    ? `${formatAda(quantity)} ADA`
-    : `${groupDigits(quantity)} ${assetLabel(policyId, assetName)}`;
+    ? { value: formatAda(quantity), unit: "ADA" }
+    : { value: groupDigits(quantity), unit: assetLabel(policyId, assetName) };
+}
+
+export function formatAmount(quantity: bigint, policyId: string, assetName: string): string {
+  const { value, unit } = amountParts(quantity, policyId, assetName);
+  return `${value} ${unit}`;
 }
 
 const SECOND = 1000;
@@ -88,6 +94,13 @@ const DATE_FORMAT = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", ti
 
 export function formatDate(ms: number): string {
   return DATE_FORMAT.format(ms);
+}
+
+const CLOCK_FORMAT = new Intl.DateTimeFormat(undefined, { timeStyle: "short" });
+
+/** The time of day, such as "14:05". */
+export function formatClock(ms: number): string {
+  return CLOCK_FORMAT.format(ms);
 }
 
 /** "in 2 h 5 min", "3 d ago" or "now", relative to `now`. */

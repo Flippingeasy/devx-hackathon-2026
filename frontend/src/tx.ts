@@ -61,7 +61,7 @@ export async function signSubmitAwait(
   const hash = built.txHash;
   onPhase({ step: "confirming", hash });
   try {
-    await built.awaitInclusion({ timeoutMs: 300_000, pollMs: 5_000 });
+    await built.awaitInclusion({ timeoutMs: 300_000, pollMs: 10_000 });
     onPhase({ step: "confirmed", hash });
     return "confirmed";
   } catch {

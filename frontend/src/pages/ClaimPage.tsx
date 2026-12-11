@@ -13,8 +13,10 @@ import {
 } from "../claims";
 import {
   Amount,
+  AmountFigure,
   Badge,
   Card,
+  Figures,
   Hash,
   Loading,
   Notice,
@@ -27,7 +29,6 @@ import {
 import { ENGINE_STATUS, engineActions, MAX_CLAIMS_PER_TX } from "../engine";
 import { loadEngine } from "../engine-state";
 import { type EpochFile, type EpochShard, fetchEpochFile, listEpochFiles, readEpochFile } from "../epochs";
-import { formatAmount } from "../format";
 import { useAsync, useNow } from "../hooks";
 import { useApp } from "../state";
 import { errorMessage } from "../tx";
@@ -77,15 +78,19 @@ function FileSummary(props: {
       </div>
       {loaded.error && <p className="field-error">{loaded.error}</p>}
       {file && (
-        <p className="muted small">
-          Campaign <Hash value={file.campaign} />, epoch {file.epoch}: {file.shards.length} shard
-          {file.shards.length === 1 ? "" : "s"}, {file.shards.reduce((n, s) => n + s.leaves.length, 0)} leaves.{" "}
-          {file.shards.map((shard, i) => (
-            <span key={shard.shard} className="check">
-              Shard {shard.shard} <Badge tone={CHECK[checks[i].status].tone}>{CHECK[checks[i].status].label}</Badge>
-            </span>
-          ))}
-        </p>
+        <>
+          <p className="muted small">
+            Campaign <Hash value={file.campaign} />, epoch {file.epoch}: {file.shards.length} shard
+            {file.shards.length === 1 ? "" : "s"}, {file.shards.reduce((n, s) => n + s.leaves.length, 0)} leaves.
+          </p>
+          <p className="shard-checks">
+            {file.shards.map((shard, i) => (
+              <span key={shard.shard} className="shard-check">
+                Shard {shard.shard} <Badge tone={CHECK[checks[i].status].tone}>{CHECK[checks[i].status].label}</Badge>
+              </span>
+            ))}
+          </p>
+        </>
       )}
       {mismatch && (
         <Notice tone="bad">
@@ -248,7 +253,7 @@ export function ClaimPage() {
           <button type="submit" disabled={!url.trim()}>
             Load URL
           </button>
-          <label className="button secondary">
+          <label className="button">
             Open file…
             <input
               type="file"
@@ -274,16 +279,28 @@ export function ClaimPage() {
           <p className="muted">No leaves for this beneficiary in the loaded files.</p>
         ) : (
           <>
-            <p className="summary">
-              {[...totals.values()].map((t) => (
-                <span key={`${t.policy}.${t.name}`}>
-                  {formatAmount(t.claimable, t.policy, t.name)} claimable, {formatAmount(t.claimed, t.policy, t.name)}{" "}
-                  claimed.{" "}
-                </span>
-              ))}
-            </p>
+            {totals.size > 0 && (
+              <Figures>
+                {[...totals.values()].flatMap((t) => [
+                  <AmountFigure
+                    key={`${t.policy}.${t.name}.claimable`}
+                    label="Claimable"
+                    value={t.claimable}
+                    policy={t.policy}
+                    name={t.name}
+                  />,
+                  <AmountFigure
+                    key={`${t.policy}.${t.name}.claimed`}
+                    label="Claimed"
+                    value={t.claimed}
+                    policy={t.policy}
+                    name={t.name}
+                  />,
+                ])}
+              </Figures>
+            )}
             <div className="table-wrap">
-              <table>
+              <table className="stack">
                 <thead>
                   <tr>
                     <th />
@@ -301,7 +318,7 @@ export function ClaimPage() {
                     const status = STATUS[row.status];
                     return (
                       <tr key={row.key}>
-                        <td>
+                        <td data-label="Claim">
                           <input
                             type="checkbox"
                             aria-label="Select to claim"
@@ -310,27 +327,28 @@ export function ClaimPage() {
                             onChange={() => toggle(row)}
                           />
                         </td>
-                        <td>
+                        <td data-label="Campaign">
                           <Hash value={row.campaign} />
                         </td>
-                        <td>{row.epoch}</td>
-                        <td>{row.shard}</td>
-                        <td>{row.leaf.index}</td>
-                        <td className="num">
+                        <td data-label="Epoch">{row.epoch}</td>
+                        <td data-label="Shard">{row.shard}</td>
+                        <td data-label="Leaf">{row.leaf.index}</td>
+                        <td data-label="Amount" className="num">
                           {d ? (
                             <Amount value={row.leaf.amount} policy={d.rewardPolicy} name={d.rewardName} />
                           ) : (
                             row.leaf.amount.toString()
                           )}
                         </td>
-                        <td title={status.hint}>
-                          <Badge tone={status.tone}>{status.label}</Badge>
-                          {row.status === "challenge" && d && (
-                            <span className="muted small">
-                              {" "}
-                              opens <When ms={d.claimableAt} now={now} />
-                            </span>
-                          )}
+                        <td data-label="Status" title={status.hint}>
+                          <span className="cell-stack">
+                            <Badge tone={status.tone}>{status.label}</Badge>
+                            {row.status === "challenge" && d && (
+                              <span className="muted small">
+                                opens <When ms={d.claimableAt} now={now} />
+                              </span>
+                            )}
+                          </span>
                         </td>
                       </tr>
                     );
@@ -366,12 +384,16 @@ export function ClaimPage() {
               )}
             </div>
             {progress && (
-              <div className="tx-status">
-                <p>
+              <div className="batch">
+                <p className="batch-count">
                   Transaction {progress.batch} of {progress.batches}: {progress.claimed} of {progress.total} leaves
                   claimed so far.
                 </p>
-                {progress.note ? <p className="muted">{progress.note}</p> : <TxStatus phase={progress.phase} />}
+                {progress.note ? (
+                  <p className="tx-status info">{progress.note}</p>
+                ) : (
+                  <TxStatus phase={progress.phase} />
+                )}
               </div>
             )}
             {outcome && (
