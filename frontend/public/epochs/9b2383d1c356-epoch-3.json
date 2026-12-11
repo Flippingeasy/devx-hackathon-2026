@@ -1,0 +1,104 @@
+{
+  "campaign": "9b2383d1c356361c4f4f30b5f084b2b67bcaf39dde427c921aa35f5a",
+  "epoch": 3,
+  "terms": "8dacd8f013c8d28372087b551e30f99569974eef3c2d7f0f4aef344110b9ab0f",
+  "total": "90000000",
+  "shards": [
+    {
+      "shard": 0,
+      "root": "04ebb4769b3caf3e9846a6236eea9e762059785dfa67806561d16432601a8edf",
+      "total": "90000000",
+      "leaves": [
+        {
+          "index": 0,
+          "beneficiary": {
+            "kind": "key",
+            "hash": "48742628bad128e6072c9b6ca5dc5d6385df5fdd72b7558ee8c8f8f1"
+          },
+          "address": "addr_test1qpy8gf3ghtgj3es89jdkefwut43cth6lm4etw4vwary03u2qfnmqfcvm9xp0ddap0kajvd00qsz9cyw6rxj4qj40xncqes4f69",
+          "amount": "24000000",
+          "proof": [
+            {
+              "hash": "76f2e3a4b229f1e90abf60e7f23ac2f6630b3398a6a5ae6c1085d93b8e30f256",
+              "sum": "18000000",
+              "left": false
+            },
+            {
+              "hash": "e06894035d4676d8085eeb9f1ad4e0c238c7b22765a7ce8271544a0e9168eff7",
+              "sum": "48000000",
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 1,
+          "beneficiary": {
+            "kind": "key",
+            "hash": "523fa07fb1a6c7959a351d642ebd3782f0a21a00986939623c57d2ff"
+          },
+          "address": "addr_test1qpfrlgrlkxnv09v6x5wkgt4ax7p0pgs6qzvxjwtz83ta9lm0mcste63egp2g6l8hlfy6mhjhu52sxgpn7w442yfrefzsxy2d5c",
+          "amount": "18000000",
+          "proof": [
+            {
+              "hash": "2b0a354881656d2f2433d67a4ba52122f67d0f84abeca176480f369fdfcfd99b",
+              "sum": "24000000",
+              "left": true
+            },
+            {
+              "hash": "e06894035d4676d8085eeb9f1ad4e0c238c7b22765a7ce8271544a0e9168eff7",
+              "sum": "48000000",
+              "left": false
+            }
+          ]
+        },
+        {
+          "index": 2,
+          "beneficiary": {
+            "kind": "key",
+            "hash": "96e4b3cbc704428ae73a448f4c94aee00cde77227470ff93df2bb46d"
+          },
+          "address": "addr_test1qztwfv7tcuzy9zh88fzg7ny54msqehnhyf68plunmu4mgmfqr4thl3ecetgfzmfre0twx0hue6gncefrnpq95g03hqnsxyhww0",
+          "amount": "18000000",
+          "proof": [
+            {
+              "hash": "261947093581de4c80bf0e3c00b26beebb71ae178faf341fff3ca69698fb5f76",
+              "sum": "30000000",
+              "left": false
+            },
+            {
+              "hash": "a6045290e3b11fca4130837a5da64842366af06d59e279aff87429b0f985e956",
+              "sum": "42000000",
+              "left": true
+            }
+          ]
+        },
+        {
+          "index": 3,
+          "beneficiary": {
+            "kind": "key",
+            "hash": "ab150266f8bb8ca5ffafc658e41f764c74d3c5c83681cfc87f891c56"
+          },
+          "address": "addr_test1qz432qnxlzacef0l4lr93eqlwex8f579eqmgrn7g07y3c4jjcc7243m045hfl653tvtmtuxkvgp77a8tv88v2yauegsq5gknp4",
+          "amount": "30000000",
+          "proof": [
+            {
+              "hash": "b050e2f0f8cee06d416b41fc2a0638b41db2b16f1e166df93ad1e4106b75d82b",
+              "sum": "18000000",
+              "left": true
+            },
+            {
+              "hash": "a6045290e3b11fca4130837a5da64842366af06d59e279aff87429b0f985e956",
+              "sum": "42000000",
+              "left": true
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "period": {
+    "start": 1797002676000,
+    "end": 1797002868000
+  },
+  "balanceDays": "33.333"
+}
