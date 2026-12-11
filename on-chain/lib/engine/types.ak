@@ -37,6 +37,11 @@ pub type CampaignDatum {
   operator: Credential,
   reward_policy: PolicyId,
   reward_name: AssetName,
+  /// blake2b_256 of the campaign's published terms: which positions qualify
+  /// and how an epoch's budget is split among them. It never changes, so
+  /// anyone can recompute an epoch's rewards and know which rule to hold the
+  /// operator to.
+  terms: ByteArray,
   /// Unallocated budget held by this UTxO.
   budget: Int,
   /// Challenge window for every epoch, in milliseconds.
@@ -112,13 +117,16 @@ pub type SpendAction {
   PostEpoch { cont_ix: Int, shards: List<ShardSpec> }
   /// Campaign: add budget (funder). Pays the fee on the added amount.
   TopUp { cont_ix: Int, amount: Int, fee_ix: Int }
-  /// Campaign: burn the NFT and withdraw the unallocated budget (funder).
-  Close
+  /// Campaign: burn the NFT and return the unallocated budget to the funder's
+  /// address (funder).
+  Close { out_ix: Int }
   /// Shard: pay leaves into library vesting (anyone).
   Claim { cont_ix: Int, claims: List<ClaimItem> }
-  /// Shard: refund a pending epoch before claims open (funder or guardian).
+  /// Shard: refund a pending shard before claims open (funder or guardian).
+  /// Several shards of one campaign can be vetoed in one transaction.
   Veto { out_ix: Int }
   /// Shard: return unclaimed funds to the funder after the deadline (anyone).
+  /// Several shards of one campaign can be reclaimed in one transaction.
   Reclaim { out_ix: Int }
 }
 
