@@ -1,5 +1,5 @@
 import { addressToData, vestingScriptAddress } from "@contracts-library/meshjs";
-import { MeshWallet } from "@meshsdk/core";
+import { core, MeshWallet } from "@meshsdk/core";
 import { describe, expect, it } from "vitest";
 
 import { bundledBlueprint } from "../blueprint.generated.js";
@@ -27,6 +27,10 @@ import {
   type SpendAction,
   spendActionFromData,
   spendActionToData,
+  credentialOk,
+  isPointerAddress,
+  outRefFromData,
+  tagToData,
   toCbor,
 } from "./data.js";
 
@@ -52,6 +56,7 @@ const CAMPAIGN: CampaignDatum = {
   operator: SCRIPT,
   rewardPolicy: "ab".repeat(28),
   rewardName: "524557",
+  terms: "7e".repeat(32),
   budget: U64_MAX,
   window: 3_600_000,
   vestDuration: 86_400_000,
@@ -94,7 +99,7 @@ const SPEND_ACTIONS: SpendAction[] = [
     ],
   },
   { type: "TopUp", contIx: 0, amount: 123_456_789n, feeIx: 1 },
-  { type: "Close" },
+  { type: "Close", outIx: 1 },
   {
     type: "Claim",
     contIx: 2,
@@ -230,6 +235,27 @@ describe("engine Plutus Data", () => {
     }
     // And a wrong constructor index is caught.
     expect(() => conforms(ref("engine/types/MintAction"), roundTrip(spendActionToData({ type: "Veto", outIx: 0 })))).toThrow();
+  });
+
+  it("tags a payment with the output reference it answers for", () => {
+    const ref = { txHash: "9e".repeat(32), outputIndex: 3 };
+    // OutputReference as Plutus data: Constr 0 [tx id bytes, index].
+    expect(roundTrip(tagToData(ref))).toEqual({ constructor: 0n, fields: [{ bytes: ref.txHash }, { int: 3n }] });
+    expect(outRefFromData(roundTrip(tagToData(ref)))).toEqual(ref);
+  });
+
+  it("checks credentials and addresses as creation does", async () => {
+    expect(credentialOk(KEY)).toBe(true);
+    expect(credentialOk({ kind: "key", hash: "a1a1" })).toBe(false);
+    expect(isPointerAddress(vestingScriptAddress(0))).toBe(false);
+    const pointer = core.PointerAddress.fromCredentials(
+      0,
+      { type: core.CredentialType.KeyHash, hash: core.Hash28ByteBase16(KEY.hash) },
+      { slot: 1n as never, txIndex: core.TxIndex(2), certIndex: core.CertIndex(3) },
+    )
+      .toAddress()
+      .toBech32();
+    expect(isPointerAddress(pointer)).toBe(true);
   });
 
   it("encodes addresses as the contracts library does", async () => {

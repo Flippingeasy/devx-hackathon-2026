@@ -9,6 +9,7 @@ import {
   leafRows,
   type LeafStatus,
   type ShardCheck,
+  termsMismatch,
 } from "../claims";
 import {
   Amount,
@@ -57,7 +58,14 @@ const CHECK: Record<ShardCheck["status"], { label: string; tone: Tone }> = {
   missing: { label: "not on chain", tone: "neutral" },
 };
 
-function FileSummary({ loaded, checks, onRemove }: { loaded: Loaded; checks: ShardCheck[]; onRemove: () => void }) {
+function FileSummary(props: {
+  loaded: Loaded;
+  checks: ShardCheck[];
+  /** The file's terms and the campaign's, when they differ. */
+  mismatch: { file: string; campaign: string } | null;
+  onRemove: () => void;
+}) {
+  const { loaded, checks, mismatch, onRemove } = props;
   const { file } = loaded;
   return (
     <li className="file">
@@ -78,6 +86,15 @@ function FileSummary({ loaded, checks, onRemove }: { loaded: Loaded; checks: Sha
             </span>
           ))}
         </p>
+      )}
+      {mismatch && (
+        <Notice tone="bad">
+          <p>
+            Terms differ: this file says it was computed under terms <Hash value={mismatch.file} />, but the campaign
+            commits to terms <Hash value={mismatch.campaign} />. Its rewards may not follow the rule the campaign
+            promised. While an epoch is in its challenge window, its funder or the guardian can veto it.
+          </p>
+        </Notice>
       )}
     </li>
   );
@@ -214,6 +231,7 @@ export function ClaimPage() {
                 checks={
                   loaded.file?.shards.map((s) => checks.get(s) ?? checkShard(loaded.file!, s, onChain)) ?? []
                 }
+                mismatch={loaded.file ? termsMismatch(loaded.file, engine.data?.campaigns ?? []) : null}
                 onRemove={() => setFiles((all) => all.filter((f) => f.source !== loaded.source))}
               />
             ))}

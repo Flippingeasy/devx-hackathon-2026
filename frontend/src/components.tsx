@@ -5,16 +5,19 @@ import { type ReactNode, useState } from "react";
 
 import { explorer } from "./chain";
 import {
+  assetLabel,
   DURATION_UNITS,
   type DurationUnit,
   formatAmount,
   formatDate,
+  formatDuration,
   formatRelative,
   shortAddress,
   shortHex,
 } from "./format";
 import { type Credential, sameCredential } from "./plutus";
 import { useApp } from "./state";
+import { assetOf, durationOf, type Terms } from "./terms";
 import type { TxPhase } from "./tx";
 
 export type Tone = "neutral" | "good" | "warn" | "bad" | "info";
@@ -103,6 +106,44 @@ export function Stat({ label, children, hint }: { label: string; children: React
       <div className="stat-label">{label}</div>
       <div className="stat-value">{children}</div>
     </div>
+  );
+}
+
+/** A terms duration ("1d") for people to read, or a dash when the terms leave it out. */
+function termsDuration(text: string | undefined): string {
+  if (text === undefined) return "–";
+  const ms = durationOf(text);
+  return ms === null ? text : formatDuration(ms);
+}
+
+/** A campaign's terms in plain words: who qualifies and how each epoch's budget is split. */
+export function TermsDetails({ terms }: { terms: Terms }) {
+  const { policyId, assetName } = assetOf(terms);
+  return (
+    <>
+      <div className="stats">
+        <Stat label="Name">{terms.name}</Stat>
+        <Stat label="Qualifying asset" hint="Holding it is what qualifies for rewards">
+          {assetLabel(policyId, assetName)} <Hash value={policyId} />
+        </Stat>
+        <Stat label="Never qualify">
+          {terms.exclude.length === 0
+            ? "nobody excluded"
+            : terms.exclude.map((c) => (
+                <div key={`${c.kind}:${c.hash}`}>
+                  <CredentialText credential={c} />
+                </div>
+              ))}
+        </Stat>
+        <Stat label="Epoch length">{termsDuration(terms.epoch)}</Stat>
+        <Stat label="Snapshots">{terms.snapshots === undefined ? "–" : `every ${termsDuration(terms.snapshots)}`}</Stat>
+      </div>
+      <p className="muted small">
+        Each epoch's budget is split pro-rata to balance × time: a holder's share is how much of the qualifying asset it
+        held multiplied by how long it held it, over the same sum for every qualifying holder. Splitting a holding
+        across wallets changes nothing but rounding.
+      </p>
+    </>
   );
 }
 

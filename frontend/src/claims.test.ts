@@ -1,10 +1,20 @@
 import { buildTree, type Credential, type MerkleLeaf } from "devx-hackathon-2026-off-chain";
 import { describe, expect, it } from "vitest";
 
-import { batchCount, checkShard, indexShards, leafRows, nextBatch } from "./claims";
-import type { ShardView } from "./engine-state";
+import { batchCount, checkShard, indexShards, leafRows, nextBatch, termsMismatch } from "./claims";
+import { groupEngineUtxos, type ShardView } from "./engine-state";
 import type { EpochFile } from "./epochs";
-import { REWARD_UNIT, SHARD_UNIT, shardDatum, utxo } from "./testing";
+import {
+  CAMPAIGN_ID,
+  campaignCbor,
+  ENGINE_HASH,
+  NFT_UNIT,
+  REWARD_UNIT,
+  SHARD_UNIT,
+  shardDatum,
+  TERMS_HASH,
+  utxo,
+} from "./testing";
 
 const alice: Credential = { kind: "key", hash: "a1".repeat(28) };
 const bob: Credential = { kind: "key", hash: "b2".repeat(28) };
@@ -121,5 +131,23 @@ describe("claim batches", () => {
   it("counts one transaction per `max` leaves of each shard", () => {
     expect(batchCount(rows, 16)).toBe(1);
     expect(batchCount(rows, 2)).toBe(3);
+  });
+});
+
+describe("an epoch file's terms", () => {
+  const { campaigns } = groupEngineUtxos(
+    [utxo("ab".repeat(32), 0, { lovelace: 2_000_000n, [NFT_UNIT]: 1n, [REWARD_UNIT]: 700n }, campaignCbor({ budget: 700n }))],
+    ENGINE_HASH,
+  );
+  const epoch = (terms?: string): EpochFile => ({ ...file(), campaign: CAMPAIGN_ID, ...(terms ? { terms } : {}) });
+
+  it("are flagged when they differ from the campaign's", () => {
+    expect(termsMismatch(epoch("11".repeat(32)), campaigns)).toEqual({ file: "11".repeat(32), campaign: TERMS_HASH });
+  });
+
+  it("pass when they match, are not stated, or the campaign is not on chain", () => {
+    expect(termsMismatch(epoch(TERMS_HASH), campaigns)).toBeNull();
+    expect(termsMismatch(epoch(), campaigns)).toBeNull();
+    expect(termsMismatch(epoch("11".repeat(32)), [])).toBeNull();
   });
 });

@@ -71,6 +71,8 @@ export type CampaignDatum = {
   operator: Credential;
   rewardPolicy: string;
   rewardName: string;
+  /** blake2b-256 of the campaign's published terms (see ./terms.ts): 32 bytes, hex. */
+  terms: string;
   /** Unallocated budget held by the campaign UTxO. */
   budget: bigint;
   /** Challenge window per epoch, in ms. */
@@ -119,7 +121,7 @@ export type ClaimItem = {
 export type SpendAction =
   | { type: "PostEpoch"; contIx: number; shards: ShardSpec[] }
   | { type: "TopUp"; contIx: number; amount: bigint; feeIx: number }
-  | { type: "Close" }
+  | { type: "Close"; outIx: number }
   | { type: "Claim"; contIx: number; claims: ClaimItem[] }
   | { type: "Veto"; outIx: number }
   | { type: "Reclaim"; outIx: number };
@@ -143,6 +145,17 @@ export function optionToData<T>(value: T | null, wrap: (v: T) => Data): Data {
 
 export function outRefToData(ref: OutRef): Data {
   return mConStr0([ref.txHash, ref.outputIndex]);
+}
+
+/**
+ * The tag a payment the engine demands carries as its inline datum: the
+ * output reference of the input it answers for. A fee is tagged with the seed
+ * (at creation) or the campaign input (at a top-up), a refund with the shard
+ * input, and a closing payout with the campaign input, so no output can be
+ * counted twice.
+ */
+export function tagToData(ref: OutRef): Data {
+  return outRefToData(ref);
 }
 
 export { credentialToData };
@@ -182,6 +195,7 @@ export function campaignDatumToData(c: CampaignDatum): Data {
     credentialToData(c.operator),
     c.rewardPolicy,
     c.rewardName,
+    c.terms,
     c.budget,
     c.window,
     c.vestDuration,
@@ -242,7 +256,7 @@ export function spendActionToData(a: SpendAction): Data {
     case "TopUp":
       return mConStr(1, [a.contIx, a.amount, a.feeIx]);
     case "Close":
-      return mConStr(2, []);
+      return mConStr(2, [a.outIx]);
     case "Claim":
       return mConStr(3, [a.contIx, a.claims.map(claimItemToData)]);
     case "Veto":
@@ -430,19 +444,20 @@ export function protocolSettingsFromData(value: unknown): EngineParams {
 }
 
 export function campaignDatumFromData(value: unknown, what = "CampaignDatum"): CampaignDatum {
-  const f = fieldsOf(value, 0, 11, what);
+  const f = fieldsOf(value, 0, 12, what);
   return {
     id: bytesOf(f[0], `${what}.id`, 28),
     owner: plutusAddressFromData(f[1], `${what}.owner`),
     operator: credentialFromData(f[2], `${what}.operator`),
     rewardPolicy: bytesOf(f[3], `${what}.reward_policy`),
     rewardName: bytesOf(f[4], `${what}.reward_name`),
-    budget: intOf(f[5], `${what}.budget`),
-    window: numberOf(f[6], `${what}.window`),
-    vestDuration: numberOf(f[7], `${what}.vest_duration`),
-    recoveryGrace: numberOf(f[8], `${what}.recovery_grace`),
-    claimDeadline: numberOf(f[9], `${what}.claim_deadline`),
-    nextEpoch: numberOf(f[10], `${what}.next_epoch`),
+    terms: bytesOf(f[5], `${what}.terms`, 32),
+    budget: intOf(f[6], `${what}.budget`),
+    window: numberOf(f[7], `${what}.window`),
+    vestDuration: numberOf(f[8], `${what}.vest_duration`),
+    recoveryGrace: numberOf(f[9], `${what}.recovery_grace`),
+    claimDeadline: numberOf(f[10], `${what}.claim_deadline`),
+    nextEpoch: numberOf(f[11], `${what}.next_epoch`),
   };
 }
 
@@ -534,8 +549,7 @@ export function spendActionFromData(value: unknown): SpendAction {
       };
     }
     case 2:
-      fieldsOf(value, 2, 0, `${what}.Close`);
-      return { type: "Close" };
+      return { type: "Close", outIx: numberOf(fieldsOf(value, 2, 1, `${what}.Close`)[0], "Close.out_ix") };
     case 3: {
       const [contIx, claims] = fieldsOf(value, 3, 2, `${what}.Claim`);
       return {
@@ -616,6 +630,20 @@ export function sameCredential(a: Credential, b: Credential): boolean {
   return a.kind === b.kind && a.hash.toLowerCase() === b.hash.toLowerCase();
 }
 
+/** A key or script credential whose hash is 28 bytes of hex, as the engine requires of roles. */
+export function credentialOk(c: Credential): boolean {
+  return (c.kind === "key" || c.kind === "script") && /^[0-9a-fA-F]{56}$/.test(c.hash);
+}
+
+/**
+ * Is this a pointer address? Its stake part is a chain pointer that the
+ * Plutus view here drops, and the engine refuses one as a campaign's owner.
+ */
+export function isPointerAddress(bech32: string): boolean {
+  const type = core.Address.fromString(bech32)?.getType();
+  return type === core.AddressType.PointerKey || type === core.AddressType.PointerScript;
+}
+
 // ---------------------------------------------------------------------------
 // The vesting output of a claim
 // ---------------------------------------------------------------------------
@@ -645,4 +673,33 @@ export function claimVestingDatumToData(
   item: { beneficiary: Credential; amount: bigint },
 ): Data {
   return vestingDatumToData(claimVestingDatum(shard, item));
+}
+
+/**
+ * Read a linear-vesting datum, the contracts library's `VestingDatum`:
+ * `Constr 0 [beneficiary, locker, [Constr 0 [policy, name, total]], start, end, recovery]`.
+ * The inverse of the library's `vestingDatumToData`, which has no reader.
+ */
+export function vestingDatumFromData(value: unknown, what = "VestingDatum"): VestingDatum {
+  const [beneficiary, locker, vesting, start, end, recovery] = fieldsOf(value, 0, 6, what);
+  return {
+    beneficiary: credentialFromData(beneficiary, `${what}.beneficiary`),
+    locker: credentialFromData(locker, `${what}.locker`),
+    vesting: listOf(vesting, `${what}.vesting`).map((asset, i) => {
+      const [policy, name, total] = fieldsOf(asset, 0, 3, `${what}.vesting[${i}]`);
+      return {
+        policyId: bytesOf(policy, `${what}.vesting[${i}].policy`),
+        assetName: bytesOf(name, `${what}.vesting[${i}].name`),
+        total: intOf(total, `${what}.vesting[${i}].total`),
+      };
+    }),
+    startTime: numberOf(start, `${what}.start_time`),
+    endTime: numberOf(end, `${what}.end_time`),
+    recoveryTime: numberOf(recovery, `${what}.recovery_time`),
+  };
+}
+
+/** Read a vesting UTxO's inline datum. */
+export function vestingDatumFromCbor(cbor: string): VestingDatum {
+  return vestingDatumFromData(fromCbor(cbor));
 }

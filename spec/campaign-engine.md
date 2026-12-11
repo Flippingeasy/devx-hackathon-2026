@@ -24,9 +24,12 @@ The engine is built from three contracts:
 |---|---|---|
 | Funder (owner) | payment credential of `owner` address | create, top up and close a campaign; veto a pending epoch; receive refunds and reclaims |
 | Operator | `operator` credential | post epoch roots |
-| Guardian | `guardian` in Settings | veto any pending epoch |
+| Guardian | `guardian` in Settings | veto any pending shard, or a whole pending epoch at once |
 | Claimant | the leaf's `beneficiary` credential | receive a reward; anyone may submit the claim, because the funds can only reach the beneficiary's vesting UTxO |
 | Anyone | none | submit claims; return expired shard funds to the funder |
+
+A script that holds a role must not be runnable by outsiders: whoever can make
+the operator's script approve a transaction can post an epoch, and so on.
 
 Each role is a pluggable credential, using the library's `authorization`
 module:
@@ -79,6 +82,7 @@ type CampaignDatum {
   operator: Credential,
   reward_policy: PolicyId,
   reward_name: AssetName,
+  terms: ByteArray,          -- 32 bytes: blake2b_256 of the campaign's published terms
   budget: Int,               -- unallocated budget held by this UTxO
   window: Int,               -- challenge window per epoch, in ms (>= min_window at creation)
   vest_duration: Int,        -- in ms, > 0
@@ -103,7 +107,7 @@ type ShardDatum {
   reward_name: AssetName,
   vest_start: Int,           -- = claimable_at
   vest_end: Int,             -- = claimable_at + vest_duration
-  recovery_time: Int,        -- = vest_end + recovery_grace
+  recovery_time: Int,        -- = max(vest_end, claim_deadline) + recovery_grace
 }
 ```
 
@@ -113,10 +117,10 @@ type ShardDatum {
 type SpendAction {
   PostEpoch { cont_ix: Int, shards: List<ShardSpec> }   -- campaign; operator
   TopUp { cont_ix: Int, amount: Int, fee_ix: Int }      -- campaign; owner
-  Close                                                  -- campaign; owner
+  Close { out_ix: Int }                                  -- campaign; owner
   Claim { cont_ix: Int, claims: List<ClaimItem> }       -- shard; anyone
-  Veto { out_ix: Int }                                   -- shard; owner or guardian
-  Reclaim { out_ix: Int }                                -- shard; anyone
+  Veto { out_ix: Int }                                   -- shard; owner or guardian; several per transaction
+  Reclaim { out_ix: Int }                                -- shard; anyone; several per transaction
 }
 type ShardSpec { root: ByteArray, total: Int, leaves: Int }
 type ClaimItem { index: Int, beneficiary: Credential, amount: Int, proof: List<ProofStep> }
@@ -183,6 +187,27 @@ input held, except exactly what the action pays out:
 Ada and reward funds beyond the tracked `budget` or `remaining` therefore stay
 locked until the UTxO is closed, vetoed or reclaimed.
 
+**Only genuine UTxOs are spent.** Every spend requires the spent UTxO itself to
+hold its engine token: the campaign NFT for a campaign, a shard token for a
+shard. A UTxO that merely sits at the engine address with a look-alike datum
+can never be spent, so it can never take part in a transaction.
+
+**Payments are tagged.** Every payment the engine demands to a party outside
+itself carries an inline datum naming the input it answers for:
+
+| Payment | Tag |
+|---|---|
+| Fee at creation | the seed's output reference |
+| Fee at a top-up | the campaign input's output reference |
+| Refund at a veto or reclaim | the shard input's output reference |
+| Payout at close | the campaign input's output reference |
+
+An output can therefore be counted once only, by one input. No other input of
+this engine, of another deployment of it, or of any other script in the
+transaction can pass the same output off as its own payment. Refunds and
+payouts also carry no reference script and hold nothing besides ada and the
+reward asset.
+
 ### Create campaign
 
 Mint redeemer `CreateCampaign { seed, out_ix, fee_ix }`.
@@ -194,12 +219,13 @@ The transaction:
 
 **`outputs[out_ix]`:**
 - payment credential = engine script; any stake credential;
-- inline datum `Campaign` with: the matching `id`, `budget > 0`, `window >= min_window`, `vest_duration > 0`, `recovery_grace > 0`, `claim_deadline > now + window`, `next_epoch = 0`, and a reward asset that is not the engine policy;
+- inline datum `Campaign` with: the matching `id`, a 32-byte `terms`, `budget > 0`, `window > 0` and `window >= min_window`, `vest_duration > 0`, `recovery_grace > 0`, `claim_deadline > now + window`, `next_epoch = 0`, and a reward asset that is not the engine policy;
+- a well-formed `owner` address (28-byte credentials, no pointer) and a 28-byte `operator` hash, since a malformed one would lock the funds for good;
 - value holds at least `budget` of the reward asset, plus the NFT;
 - value holds nothing else besides ada.
 
 **`outputs[fee_ix]`:**
-- pays `fee_address` at least the fee on `budget`;
+- pays `fee_address` at least the fee on `budget`, tagged with the seed;
 - is not required when that fee is 0.
 
 Settings must not be paused.
@@ -211,7 +237,7 @@ Spend redeemer `TopUp { cont_ix, amount, fee_ix }`.
 - The owner authorizes, with `amount > 0`, and the protocol is not paused.
 - This is the only engine input, and nothing is minted under the engine policy.
 - The continuation at `cont_ix` keeps the same address and datum except `budget += amount`. It holds the NFT, the new budget, and at least `amount` more of the reward asset than the input did.
-- The fee output at `fee_ix` pays at least the fee on `amount` to `fee_address`.
+- The fee output at `fee_ix` pays at least the fee on `amount` to `fee_address`, tagged with the campaign input.
 
 ### Post epoch
 
@@ -231,6 +257,7 @@ Spend redeemer `PostEpoch { cont_ix, shards }`, together with mint `MintShards`.
 - **`outputs[cont_ix + 1 + i]`** for each `i`:
   - at the campaign's address;
   - its `Shard` datum built from `shards[i]`: `epoch = next_epoch`, `shard = i`, `remaining = total`, `claimed = zeros(ceil(leaves/8))`, the vesting schedule derived from `claimable_at`, and the remaining fields copied from the campaign;
+  - `recovery_time = max(vest_end, claim_deadline) + recovery_grace`. The funder may recover unwithdrawn vesting only once both the vesting and the claim deadline have passed, so a reward claimed at any time up to the deadline can never be taken back at once;
   - holds at least `total` of the reward asset and exactly one shard token, and nothing else besides ada.
 
 **Mint:** exactly `{#01‖id: n}` under the engine policy.
@@ -240,6 +267,7 @@ Spend redeemer `PostEpoch { cont_ix, shards }`, together with mint `MintShards`.
 Spend redeemer `Claim { cont_ix, claims }`, on a shard.
 
 - `now >= claimable_at`.
+- Every input of the transaction sits at a key address or at this engine, and nothing is minted under the engine policy. A claim shares its transaction with no other script, so nothing else (an older vesting position, another deployment of the engine) can count a claim's vesting output as its own.
 - For each item `k`, in order:
   - `index < leaves`;
   - the item's bit is still clear, and is then set;
@@ -261,24 +289,23 @@ Spend redeemer `Veto { out_ix }`, on a shard.
 
 - The upper bound is at most `claimable_at`, so the veto lands strictly before claims open.
 - The owner or the guardian authorizes; the guardian is read from Settings. An owner's veto needs no Settings reference.
-- This is the only engine input, and the shard token is burned.
-- `outputs[out_ix]` pays the owner's address at least `remaining` of the reward asset.
+- `outputs[out_ix]` is the refund: at the owner's address, tagged with this shard's output reference, holding everything the shard held except its shard token.
+- The transaction burns exactly one shard token of this campaign per engine input. Several shards of one campaign can therefore be vetoed together, each with its own refund; no other engine action can share the transaction.
 
 ### Reclaim
 
 Spend redeemer `Reclaim { out_ix }`, on a shard; anyone may submit it.
 
 - `now >= claim_deadline`.
-- This is the only engine input, and the shard token is burned.
-- `outputs[out_ix]` pays the owner's address at least `remaining`.
+- The refund and the burn follow the same rules as a veto, so several expired shards of one campaign can be reclaimed together.
 
 ### Close
 
-Spend redeemer `Close`, on a campaign.
+Spend redeemer `Close { out_ix }`, on a campaign.
 
 - The owner authorizes.
 - This is the only engine input, and the campaign NFT is burned.
-- The unallocated budget goes wherever the owner directs. Shards already posted are unaffected.
+- `outputs[out_ix]` returns the unallocated budget to the owner's address, tagged with the campaign's output reference, holding everything the campaign held except its NFT. Shards already posted are unaffected.
 
 ## Invariants
 
@@ -286,17 +313,50 @@ Spend redeemer `Close`, on a campaign.
 2. **Solvency:** each shard is funded with its root's `total`, and the sum tree caps the claims against it at `total`.
 3. **One payment per leaf:** a leaf's bit flips once, and the amount paid equals the leaf's amount.
 4. **Optimistic window:** nothing in an epoch can be claimed before `claimable_at`. Until then, the owner or the guardian can veto it and refund it in full. Every shard carries its own root, so no claim can ever use a stale or pending root.
-5. **Exact vesting:** every claim output has the claimant as beneficiary and the campaign's schedule, locker and recovery time. One output belongs to one leaf.
+5. **Exact vesting:** every claim output has the claimant as beneficiary and the campaign's schedule, locker and recovery time. One output belongs to one leaf, and because a claim's transaction holds no other script's inputs, it cannot double as anything else. The funder can never cancel a vesting position before the claim deadline plus the grace.
 6. **On-chain fee:** the fee is paid on every deposit, at the Settings rate in force when the deposit is made, rounded up and never above 10%.
-7. **Authenticity:** shard tokens are minted only when a campaign UTxO is spent with `PostEpoch`, and only the creation transaction can mint the campaign NFT.
+7. **Authenticity:** shard tokens are minted only when a campaign UTxO is spent with `PostEpoch`, and only the creation transaction can mint the campaign NFT. Only UTxOs that hold their engine token can be spent at all.
 8. **Pause safety:** pausing stops only new money and new epochs. Claims, vetoes, reclaims and closing always stay available.
-9. **No mixing:** create, top-up, post, veto, reclaim and close each run alone among engine inputs. Only claims batch.
-10. **No skimming:** a continuation keeps everything its input held, less exactly what the action pays out. Claim outputs hold only ada and the reward asset, with no reference script.
+9. **No mixing:** create, top-up, post and close each run alone among engine inputs. Claims batch with claims; vetoes and reclaims batch with each other, within one campaign.
+10. **Fixed terms:** a campaign's `terms` hash is set at creation and never changes: every continuation reproduces the datum except `budget` and `next_epoch`.
+11. **No skimming:** a continuation keeps everything its input held, less exactly what the action pays out. A refund or closing payout returns everything the UTxO held. Claim outputs, refunds and payouts hold only ada and the reward asset, with no reference script.
+12. **One payment, one input:** fee, refund and payout outputs are tagged with the input they answer for, so no output is ever counted twice.
+
+## Campaign terms
+
+A campaign commits on chain to the rule its rewards follow. `terms` is the
+blake2b-256 hash of a terms file, hashed exactly as published:
+
+```json
+{
+  "version": 1,
+  "name": "DEMO-LP holders",
+  "asset": "<policy id, hex>.<asset name, hex>",
+  "exclude": [{ "kind": "script", "hash": "<28 bytes, hex>" }],
+  "weight": "balance-time",
+  "epoch": "1d",
+  "snapshots": "1h"
+}
+```
+
+- **`asset`:** holding it is what qualifies.
+- **`exclude`:** credentials that never qualify, such as a pool script that
+  holds the asset on others' behalf.
+- **`weight`:** `balance-time` is the only rule. An epoch's budget is split
+  strictly pro-rata to balance × time, so splitting a position across wallets
+  changes nothing but rounding.
+- **`epoch`, `snapshots`:** the nominal epoch length and snapshot cadence, for
+  readers.
+
+The validator checks only that the hash is 32 bytes. Its job is to make the
+rule fixed and public. With it, "a wrong root" has a meaning: anyone holding
+balance snapshots for an epoch can recompute the split under the terms and
+compare it, leaf by leaf, with the published epoch file.
 
 ## Deposits
 
 Every output needs the ledger's minimum ada. The off-chain builders provide it
-as follows; the validator only requires that it never leaves early (invariant 10).
+as follows; the validator only requires that it never leaves early (invariant 11).
 
 | Output | Who provides its min-ada | Where it ends up |
 |---|---|---|
@@ -315,24 +375,29 @@ falling below the minimum, and no claimant ever has to top up a shard.
   cannot pay out more than its total, and it cannot pay anything before the
   window closes. What stops a wrong root is a veto, so someone must watch: the
   funder, the guardian, or anyone who alerts them. `verify-epoch` recomputes
-  every root from the published file.
+  every root from the published file and, given balance snapshots, the whole
+  split under the campaign's terms.
+- **Snapshots are observations.** The chain does not serve past balances
+  cheaply, so a watcher checks an epoch against snapshots it took itself, or
+  against the operator's published ones. Two honest observers who sample at
+  different moments can differ slightly; the terms' cadence keeps that small.
 - **Well-formed trees are the operator's job.** A tree whose leaves share an
   index, or carry an index at or beyond `leaves`, locks those leaves out until
   the funds are reclaimed. The watcher checks both.
 - **Late claims race the reclaim.** A claim has no deadline check; after
   `claim_deadline` a leaf can still be claimed until someone reclaims the shard.
-- **Refunds carry no datum requirement.** Veto and reclaim pay the owner's
-  address and do not constrain the output's datum. An owner that is a script
-  must be able to spend an output with any datum, or none.
+- **Refunds, payouts and fees carry a tag datum.** An owner or fee address
+  that is a script must be able to spend an output whose datum is an output
+  reference.
 - **Rewards are split-neutral, not Sybil-proof.** Pro-rata rewards make
   splitting a position pointless, but they cannot tell one person from many.
 - **Not audited.** ContractsLibrary v0.x is itself a pre-release.
 
 ## Off-chain loop
 
-1. **Snapshot:** each epoch, record qualifying positions, for example holders of an LP token, over time.
-2. **Compute:** split the epoch budget strictly pro-rata to balance × time. Splitting a position across wallets does not change its total reward, apart from rounding.
+1. **Snapshot:** through each epoch, record who holds the terms' qualifying asset, on the terms' cadence.
+2. **Compute:** split the epoch budget strictly pro-rata to balance × time, as the terms say. Splitting a position across wallets does not change its total reward, apart from rounding.
 3. **Build:** build the sum trees, one per shard of up to 2,048 leaves, and post the roots.
 4. **Publish:** publish the leaf files (allocations, proofs and roots).
-5. **Watch:** a watcher recomputes every root from the published file and vetoes any mismatch inside the window.
+5. **Watch:** a watcher recomputes every root from the published file, recomputes the split from snapshots under the terms, and vetoes any mismatch inside the window.
 6. **Reconcile:** for each campaign, report spend against qualifying balance-days.

@@ -4,6 +4,7 @@ import {
   TxBuilder,
   type TxWallet,
   type UTxO,
+  type UtxoInput,
 } from "@meshsdk/core";
 import type { ScriptAuthorizer } from "@contracts-library/meshjs";
 
@@ -209,27 +210,53 @@ export class CampaignEngine {
     });
   }
 
-  /** Claim a batch of leaves, from one shard or several (see `claimable`). */
-  async claim(claims: ShardClaims[]): Promise<BuiltTx> {
-    return tx.claim(this.context(), { claims, now: await this.now() });
+  /**
+   * Claim a batch of leaves, from one shard or several (see `claimable`). Each
+   * shard may be given as read (`ShardUtxo`) or as a plain UTxO; the same
+   * holds for `veto` and `reclaim`.
+   */
+  async claim(
+    claims: (Omit<ShardClaims, "shard"> & { shard: ShardUtxo | UtxoInput })[],
+  ): Promise<BuiltTx> {
+    const read = claims.map((c) => ({ shard: tx.asShard(c.shard, this.engine), items: c.items }));
+    return tx.claim(this.context(), { claims: read, now: await this.now() });
   }
 
-  /** Veto a pending shard, as its owner (default) or as the Settings guardian. */
+  /**
+   * Veto pending shards of one campaign, as its owner (default) or as the
+   * Settings guardian: one shard, or several in one transaction (at most
+   * `refundBatchSize()`).
+   */
   async veto(
-    shard: ShardUtxo,
+    shards: ShardUtxo | UtxoInput | (ShardUtxo | UtxoInput)[],
     options: { by?: "owner" | "guardian"; authorizer?: ScriptAuthorizer } = {},
   ): Promise<BuiltTx> {
     const [settings, now] = await Promise.all([this.settings(), this.now()]);
-    return tx.veto(this.context(), { shard, now, settings, ...options });
+    return tx.veto(this.context(), { shards: this.readShards(shards), now, settings, ...options });
   }
 
-  /** Return an expired shard's unclaimed funds to its funder. */
-  async reclaim(shard: ShardUtxo): Promise<BuiltTx> {
-    return tx.reclaim(this.context(), { shard, now: await this.now() });
+  /**
+   * Return expired shards' unclaimed funds to their funder: one shard, or
+   * several of one campaign in one transaction (at most `refundBatchSize()`).
+   */
+  async reclaim(shards: ShardUtxo | UtxoInput | (ShardUtxo | UtxoInput)[]): Promise<BuiltTx> {
+    return tx.reclaim(this.context(), { shards: this.readShards(shards), now: await this.now() });
   }
 
-  /** Close a campaign: burn its NFT and withdraw the unallocated budget. */
-  async close(id: string, options: { to?: string; authorizer?: ScriptAuthorizer } = {}): Promise<BuiltTx> {
+  /** Most shards one veto or reclaim transaction holds, with this engine's script source. */
+  refundBatchSize(): number {
+    return this.context().referenceScript !== undefined ? tx.REFUND_BATCH.withReference : tx.REFUND_BATCH.inline;
+  }
+
+  /**
+   * Close a campaign: burn its NFT and pay the funder everything it holds (the
+   * unallocated budget and its deposit), at the owner's address.
+   */
+  async close(id: string, options: { authorizer?: ScriptAuthorizer } = {}): Promise<BuiltTx> {
     return tx.close(this.context(), { campaign: await this.requireCampaign(id), ...options });
+  }
+
+  private readShards(shards: ShardUtxo | UtxoInput | (ShardUtxo | UtxoInput)[]): ShardUtxo[] {
+    return (Array.isArray(shards) ? shards : [shards]).map((s) => tx.asShard(s, this.engine));
   }
 }

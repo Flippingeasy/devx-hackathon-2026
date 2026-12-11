@@ -599,12 +599,11 @@ fn shards_ok(
       // The funder may recover unwithdrawn vesting only once both the vesting
       // and the claim deadline have passed, plus the grace: a reward claimed
       // at any time up to the deadline can never be taken back at once.
-      let recovery_from =
-        if vest_end > c.claim_deadline {
-          vest_end
-        } else {
-          c.claim_deadline
-        }
+      let recovery_from = if vest_end > c.claim_deadline {
+        vest_end
+      } else {
+        c.claim_deadline
+      }
       let expected: Data = Shard(
         ShardDatum {
           campaign: c.id,
@@ -914,12 +913,11 @@ fn shard_of(
   claimable_at: Int,
 ) -> ShardDatum {
   let vest_end = claimable_at + c.vest_duration
-  let recovery_from =
-    if vest_end > c.claim_deadline {
-      vest_end
-    } else {
-      c.claim_deadline
-    }
+  let recovery_from = if vest_end > c.claim_deadline {
+    vest_end
+  } else {
+    c.claim_deadline
+  }
   ShardDatum {
     campaign: c.id,
     epoch: c.next_epoch,
@@ -2156,8 +2154,10 @@ test post_fails_with_recovery_before_the_claim_deadline() fail {
   let tx = post_tx(c, specs)
   expect [cont, _] = tx.outputs
   let honest = shard_of(c, 0, spec_of(leaves_a()), post_hi + c.window)
-  let early =
-    ShardDatum { ..honest, recovery_time: honest.vest_end + c.recovery_grace }
+  let early = ShardDatum {
+    ..honest,
+    recovery_time: honest.vest_end + c.recovery_grace,
+  }
   post(
     c,
     specs,
@@ -2173,16 +2173,15 @@ test funder_cannot_cancel_a_reward_claimed_on_the_last_day() {
   let now = d.claim_deadline - hour
   let items = [item(leaves_a(), 0)]
   let lock = lock_of(d, item(leaves_a(), 0))
-  let cancel_tx =
-    Transaction {
-      ..placeholder,
-      inputs: [
-        Input { output_reference: oref(50), output: vesting_output(lock, 3_000) },
-      ],
-      outputs: [key_output(owner_key, reward(3_000))],
-      validity_range: interval.between(now + 1, now + hour),
-      extra_signatories: [owner_key],
-    }
+  let cancel_tx = Transaction {
+    ..placeholder,
+    inputs: [
+      Input { output_reference: oref(50), output: vesting_output(lock, 3_000) },
+    ],
+    outputs: [key_output(owner_key, reward(3_000))],
+    validity_range: interval.between(now + 1, now + hour),
+    extra_signatories: [owner_key],
+  }
   and {
     claim(d, items, claim_tx(d, items, now)),
     !linear.validate_cancel(lock, cancel_tx),
@@ -2193,7 +2192,8 @@ test funder_cannot_cancel_a_reward_claimed_on_the_last_day() {
 
 const other_engine = #"e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1"
 
-const other_vesting = #"33333333333333333333333333333333333333333333333333333333"
+const other_vesting =
+  #"33333333333333333333333333333333333333333333333333333333"
 
 /// The same funder's expired shard in a second deployment of the engine
 /// (another vesting hash, so another script hash).
@@ -2213,16 +2213,15 @@ fn other_deployments_shard(d: ShardDatum) -> Input {
 fn two_deployments_reclaim(second_refund_ix: Int, outputs: List<Output>) -> Bool {
   let d = shard_a()
   let token = shard_token_name(d.campaign)
-  let tx =
-    Transaction {
-      ..placeholder,
-      inputs: [shard_input(d, 3), other_deployments_shard(d)],
-      outputs,
-      mint: assets.from_asset(own, token, -1)
-        |> assets.add(other_engine, token, -1),
-      validity_range: interval.between(d.claim_deadline, d.claim_deadline + hour),
-      extra_signatories: [stranger_key],
-    }
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [shard_input(d, 3), other_deployments_shard(d)],
+    outputs,
+    mint: assets.from_asset(own, token, -1)
+      |> assets.add(other_engine, token, -1),
+    validity_range: interval.between(d.claim_deadline, d.claim_deadline + hour),
+    extra_signatories: [stranger_key],
+  }
   and {
     spend(Shard(d), Reclaim { out_ix: 0 }, oref(3), tx),
     mint(BurnTokens, tx),
@@ -2261,8 +2260,13 @@ test one_refund_cannot_settle_shards_of_two_deployments() fail {
 
 fn reclaim_with_refund(refund: Output) -> Bool {
   let d = shard_a()
-  let tx =
-    refund_tx(d, 6_000, d.claim_deadline, d.claim_deadline + hour, stranger_key)
+  let tx = refund_tx(
+    d,
+    6_000,
+    d.claim_deadline,
+    d.claim_deadline + hour,
+    stranger_key,
+  )
   reclaim(d, Transaction { ..tx, outputs: [refund] })
 }
 
@@ -2287,13 +2291,20 @@ test reclaim_must_return_the_shards_ada() fail {
 test reclaim_must_return_untracked_reward_funds() fail {
   // The shard holds 1,000 more of the reward asset than `remaining` says.
   let d = shard_a()
-  let tx =
-    refund_tx(d, 6_000, d.claim_deadline, d.claim_deadline + hour, stranger_key)
+  let tx = refund_tx(
+    d,
+    6_000,
+    d.claim_deadline,
+    d.claim_deadline + hour,
+    stranger_key,
+  )
   reclaim(
     d,
     Transaction {
       ..tx,
-      inputs: [Input { output_reference: oref(3), output: shard_output(d, 7_000) }],
+      inputs: [
+        Input { output_reference: oref(3), output: shard_output(d, 7_000) },
+      ],
     },
   )
 }
@@ -2314,7 +2325,10 @@ test refund_fails_with_a_reference_script() fail {
 test refund_fails_with_other_tokens() fail {
   let refund = tagged(key_output(owner_key, reward(6_000)), oref(3))
   reclaim_with_refund(
-    Output { ..refund, value: refund.value |> assets.add(stranger_key, "junk", 1) },
+    Output {
+      ..refund,
+      value: refund.value |> assets.add(stranger_key, "junk", 1),
+    },
   )
 }
 
@@ -2398,11 +2412,10 @@ test claim_fails_beside_a_vesting_input() fail {
   // stand in as the old lock's continuation and the old one walk free.
   let d = shard_a()
   let it = item(leaves_a(), 0)
-  let old_lock =
-    Input {
-      output_reference: oref(50),
-      output: vesting_output(lock_of(d, it), 3_000),
-    }
+  let old_lock = Input {
+    output_reference: oref(50),
+    output: vesting_output(lock_of(d, it), 3_000),
+  }
   let tx = claim_tx(d, [it], d.claimable_at)
   claim(
     d,
@@ -2431,11 +2444,10 @@ test claim_passes_beside_a_key_input() {
   let d = shard_a()
   let it = item(leaves_a(), 0)
   let tx = claim_tx(d, [it], d.claimable_at)
-  let wallet =
-    Input {
-      output_reference: oref(60),
-      output: key_output(stranger_key, assets.from_lovelace(5_000_000)),
-    }
+  let wallet = Input {
+    output_reference: oref(60),
+    output: key_output(stranger_key, assets.from_lovelace(5_000_000)),
+  }
   claim(d, [it], Transaction { ..tx, inputs: [wallet, ..tx.inputs] })
 }
 
@@ -2460,22 +2472,23 @@ test a_shard_without_its_token_cannot_be_claimed() fail {
   let d = shard_a()
   let it = item(leaves_a(), 0)
   let tx = claim_tx(d, [it], d.claimable_at)
-  let copy =
-    Input {
-      output_reference: oref(3),
-      output: Output { ..shard_output(d, d.remaining), value: reward(d.remaining) },
-    }
+  let copy = Input {
+    output_reference: oref(3),
+    output: Output {
+      ..shard_output(d, d.remaining),
+      value: reward(d.remaining),
+    },
+  }
   claim(d, [it], Transaction { ..tx, inputs: [copy] })
 }
 
 test a_campaign_without_its_nft_cannot_be_topped_up() fail {
   let c = the_campaign()
   let tx = top_up_tx(c, 5_000, 100, owner_key)
-  let copy =
-    Input {
-      output_reference: oref(1),
-      output: Output { ..campaign_output(c), value: reward(c.budget) },
-    }
+  let copy = Input {
+    output_reference: oref(1),
+    output: Output { ..campaign_output(c), value: reward(c.budget) },
+  }
   top_up(c, 5_000, Transaction { ..tx, inputs: [copy] })
 }
 
@@ -2485,19 +2498,22 @@ test fee_cannot_be_the_campaigns_own_output() fail {
   // Settings names the campaign's own address as the fee address, and the
   // top-up points its fee at the continuation.
   let c = the_campaign()
-  let settings =
-    settings_of(
-      EngineParams { ..default_params(), fee_address: address.from_script(own) },
-    )
-  let tx =
-    Transaction {
-      ..placeholder,
-      inputs: [campaign_input(c)],
-      reference_inputs: [settings],
-      outputs: [campaign_output(CampaignDatum { ..c, budget: c.budget + 5_000 })],
-      extra_signatories: [owner_key],
-    }
-  spend(Campaign(c), TopUp { cont_ix: 0, amount: 5_000, fee_ix: 0 }, oref(1), tx)
+  let settings = settings_of(
+    EngineParams { ..default_params(), fee_address: address.from_script(own) },
+  )
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [campaign_input(c)],
+    reference_inputs: [settings],
+    outputs: [campaign_output(CampaignDatum { ..c, budget: c.budget + 5_000 })],
+    extra_signatories: [owner_key],
+  }
+  spend(
+    Campaign(c),
+    TopUp { cont_ix: 0, amount: 5_000, fee_ix: 0 },
+    oref(1),
+    tx,
+  )
 }
 
 test top_up_fails_with_an_untagged_fee() fail {

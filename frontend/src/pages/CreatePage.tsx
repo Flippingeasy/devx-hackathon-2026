@@ -29,6 +29,7 @@ import type { Credential } from "../plutus";
 import { useApp } from "../state";
 import { errorMessage, isBusy, signSubmitAwait, type TxPhase } from "../tx";
 import { DeploymentNotice } from "./CampaignsPage";
+import { NEW_TERMS, resolveTerms, type TermsInput, TermsSection } from "./TermsSection";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -57,6 +58,7 @@ export function CreatePage() {
   const [operatorMode, setOperatorMode] = useState<"wallet" | "other">("wallet");
   const [operatorKind, setOperatorKind] = useState<Credential["kind"]>("key");
   const [operatorHash, setOperatorHash] = useState("");
+  const [termsInput, setTermsInput] = useState<TermsInput>(NEW_TERMS);
   const [phase, setPhase] = useState<TxPhase>({ step: "idle" });
   const [created, setCreated] = useState<string | null>(null);
 
@@ -122,9 +124,13 @@ export function CreatePage() {
 
   const fee = params && budget !== null && budget > 0n ? depositFee(budget, params) : null;
 
+  const terms = resolveTerms(termsInput);
+  const termsHash = terms !== null && "terms" in terms ? terms.terms.hash : null;
+
   const request: CreateCampaignRequest | null =
     wallet &&
     operator &&
+    termsHash &&
     budget !== null &&
     budget > 0n &&
     !assetError &&
@@ -137,6 +143,7 @@ export function CreatePage() {
       ? {
           rewardPolicy,
           rewardName,
+          terms: termsHash,
           budget,
           window: windowMs,
           vestDuration: vestMs,
@@ -240,6 +247,8 @@ export function CreatePage() {
           )}
         </div>
 
+        <TermsSection input={termsInput} onChange={setTermsInput} />
+
         <h2>Schedule</h2>
         <div className="grid">
           <Field
@@ -310,6 +319,9 @@ export function CreatePage() {
             {fee !== null && budget !== null ? formatAmount(budget + fee, rewardPolicy, rewardName) : "–"}
           </Stat>
           <Stat label="Funder">{wallet ? "your wallet's change address" : "–"}</Stat>
+          <Stat label="Terms" hint="The hash of the terms file, which the campaign commits to">
+            {termsHash ? <Hash value={termsHash} /> : "–"}
+          </Stat>
         </div>
 
         <div className="actions">
@@ -317,6 +329,7 @@ export function CreatePage() {
             Create campaign
           </button>
           {!wallet && <span className="muted small">Connect a wallet to fund the campaign.</span>}
+          {wallet && !termsHash && <span className="muted small">State the campaign's terms first.</span>}
           {wallet && deployment.settingsReady && settings.data === null && (
             <span className="muted small">The protocol settings were not found, so the fee is unknown.</span>
           )}

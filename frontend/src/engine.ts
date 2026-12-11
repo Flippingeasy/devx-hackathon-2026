@@ -9,13 +9,7 @@
 // object, and a submit through it clears that cache.
 
 import type { BrowserWallet, BuiltTx } from "@meshsdk/core";
-import {
-  CampaignEngine,
-  type ClaimItem,
-  engineScript,
-  hasBundledBlueprint,
-  readShard,
-} from "devx-hackathon-2026-off-chain";
+import { CampaignEngine, type ClaimItem, engineScript, hasBundledBlueprint } from "devx-hackathon-2026-off-chain";
 
 import { type ChainProvider, NETWORK_ID } from "./chain";
 import { MAX_CLAIMS_INLINE, MAX_CLAIMS_WITH_REFERENCE } from "./claims";
@@ -113,6 +107,11 @@ export type CreateCampaignRequest = {
   rewardPolicy: string;
   /** Hex; "" for ada. */
   rewardName: string;
+  /**
+   * blake2b-256 of the campaign's terms file, exactly as published (see
+   * ./terms.ts): 64 hex chars. The campaign commits to it for good.
+   */
+  terms: string;
   /** In the reward asset's smallest unit (lovelace for ada). The fee is paid on top. */
   budget: bigint;
   /** Challenge window per epoch, ms. */
@@ -148,6 +147,7 @@ export async function buildCreateCampaign(
     owner: request.owner,
     operator: request.operator,
     reward: { policyId: request.rewardPolicy, assetName: request.rewardName },
+    terms: request.terms,
     budget: request.budget,
     window: request.window,
     vestDuration: request.vestDuration,
@@ -172,8 +172,7 @@ export type ShardClaim = { shard: ShardView; items: ClaimItem[] };
  * from claimable_at. Spec: "Claim (batch)".
  */
 export async function buildClaim(ctx: EngineContext, claims: ShardClaim[]): Promise<BuiltTx> {
-  const engine = engineFor(ctx);
-  return engine.claim(claims.map((c) => ({ shard: readShard(c.shard.utxo, engine.engine), items: c.items })));
+  return engineFor(ctx).claim(claims.map((c) => ({ shard: c.shard.utxo, items: c.items })));
 }
 
 /**
@@ -181,8 +180,7 @@ export async function buildClaim(ctx: EngineContext, claims: ShardClaim[]): Prom
  * says whose key the wallet holds: the funder's or the guardian's. Spec: "Veto".
  */
 export async function buildVeto(ctx: EngineContext, shard: ShardView, by: "owner" | "guardian"): Promise<BuiltTx> {
-  const engine = engineFor(ctx);
-  return engine.veto(readShard(shard.utxo, engine.engine), { by });
+  return engineFor(ctx).veto(shard.utxo, { by });
 }
 
 /**
@@ -190,8 +188,7 @@ export async function buildVeto(ctx: EngineContext, shard: ShardView, by: "owner
  * Anyone may submit it. Spec: "Reclaim".
  */
 export async function buildReclaim(ctx: EngineContext, shard: ShardView): Promise<BuiltTx> {
-  const engine = engineFor(ctx);
-  return engine.reclaim(readShard(shard.utxo, engine.engine));
+  return engineFor(ctx).reclaim(shard.utxo);
 }
 
 /**

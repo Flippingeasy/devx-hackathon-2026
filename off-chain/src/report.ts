@@ -1,6 +1,7 @@
 import { parseFixed } from "./cli-args.js";
 import type { CampaignUtxo, ShardUtxo } from "./engine/builders.js";
 import { decimal, type Epoch } from "./engine/rewards.js";
+import type { Terms } from "./engine/terms.js";
 
 // What `report` prints for a campaign: spend against qualifying balance-days
 // (spec/campaign-engine.md, "Off-chain loop", step 6). Every amount is a
@@ -29,6 +30,11 @@ export type CampaignSummary = {
   open: boolean;
   /** The reward asset: "lovelace", POLICY.NAME, or "units" when nothing on chain says. */
   reward: string;
+  /**
+   * The hash of the terms the campaign commits to: from its datum while it is
+   * open, else as its epoch files record it.
+   */
+  terms?: string;
   /** The campaign's unallocated budget, while it is open. */
   unallocated?: bigint;
   nextEpoch?: number;
@@ -73,10 +79,12 @@ export function summarizeCampaign(
     };
   });
   const sum = (pick: (e: EpochSummary) => bigint) => summaries.reduce((acc, e) => acc + pick(e), 0n);
+  const terms = campaign?.datum.terms ?? epochs.find((e) => e.terms !== undefined)?.terms;
   return {
     id,
     open: campaign !== undefined,
     reward,
+    ...(terms !== undefined && { terms }),
     ...(campaign && {
       unallocated: campaign.datum.budget,
       nextEpoch: campaign.datum.nextEpoch,
@@ -93,9 +101,24 @@ export function summarizeCampaign(
   };
 }
 
-/** The summary as the lines `report` prints. */
-export function formatCampaignSummary(s: CampaignSummary): string[] {
+/** How terms read in a line: what qualifies and what never does. */
+export function describeTerms(terms: Terms): string {
+  const excluded = terms.exclude.length === 0 ? "" : `, ${terms.exclude.length} credential(s) excluded`;
+  const cadence =
+    terms.epoch !== undefined || terms.snapshots !== undefined
+      ? ` (epochs of ${terms.epoch ?? "?"}, snapshots every ${terms.snapshots ?? "?"})`
+      : "";
+  return `"${terms.name}": pro-rata to balance × time of ${terms.asset}${excluded}${cadence}`;
+}
+
+/**
+ * The summary as the lines `report` prints; with `terms`, the terms file whose
+ * hash the caller has checked against `s.terms`.
+ */
+export function formatCampaignSummary(s: CampaignSummary, terms?: Terms): string[] {
   const lines = [`Campaign ${s.id}${s.open ? "" : " (closed)"}`, `  reward:          ${s.reward}`];
+  if (s.terms !== undefined) lines.push(`  terms:           ${s.terms}`);
+  if (terms !== undefined) lines.push(`                   ${describeTerms(terms)}`);
   if (s.unallocated !== undefined) lines.push(`  unallocated:     ${s.unallocated}`);
   if (s.nextEpoch !== undefined) lines.push(`  next epoch:      ${s.nextEpoch}`);
   if (s.claimDeadline !== undefined) {

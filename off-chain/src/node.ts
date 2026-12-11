@@ -230,6 +230,11 @@ export type EngineDeployment = {
   referenceScript?: OutRef;
   /** The Settings policy the script was parameterised with, to catch a stale file. */
   settingsPolicy?: string;
+  /**
+   * The hash of the script published there. A new validator, or new
+   * parameters, change it; a record whose hash is not the engine's is ignored.
+   */
+  engineHash?: string;
 };
 
 export function loadDeployment(path = DEPLOYMENT_FILE): SettingsDeployment | null {
@@ -295,19 +300,24 @@ export async function createEngineFromEnv(options: {
   const network = await resolveNetwork(env, provider);
 
   const settings = new ProtocolSettings({ provider, wallet, network, deployment });
+  // Use the recorded reference script only if it holds this engine: a record
+  // with the script's hash must match it, an older one the Settings policy.
+  const plain = new CampaignEngine({ provider, network, wallet, settings: settings.ref });
   const recorded = options.engine ?? {};
-  const referenceScript =
-    recorded.referenceScript !== undefined &&
-    (recorded.settingsPolicy === undefined || recorded.settingsPolicy === settings.ref.policyId)
-      ? recorded.referenceScript
-      : undefined;
-  const engine = new CampaignEngine({
-    provider,
-    network,
-    wallet,
-    settings: settings.ref,
-    ...(referenceScript && { referenceScript }),
-  });
+  const current =
+    recorded.engineHash !== undefined
+      ? recorded.engineHash === plain.engine.hash
+      : recorded.settingsPolicy === undefined || recorded.settingsPolicy === settings.ref.policyId;
+  const engine =
+    recorded.referenceScript !== undefined && current
+      ? new CampaignEngine({
+          provider,
+          network,
+          wallet,
+          settings: settings.ref,
+          referenceScript: recorded.referenceScript,
+        })
+      : plain;
   return { engine, settings, wallet, provider, network };
 }
 

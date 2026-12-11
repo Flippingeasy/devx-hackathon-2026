@@ -461,7 +461,8 @@ button.hash {
 }
 
 input,
-select {
+select,
+textarea {
   font: inherit;
   font-size: 0.9rem;
   padding: 0.4rem 0.6rem;
@@ -472,8 +473,14 @@ select {
   min-width: 0;
 }
 
+textarea {
+  font-family: var(--mono);
+  resize: vertical;
+}
+
 input:focus,
 select:focus,
+textarea:focus,
 button:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
@@ -672,4 +679,37 @@ input[type="radio"] {
 
 .position .stats + .stats {
   margin-top: 0.75rem;
+}
+
+/* Campaign terms */
+
+.choice {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  gap: 1.25rem;
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.choice legend {
+  margin-bottom: 0.3rem;
+}
+
+.terms-result {
+  display: grid;
+  gap: 0.6rem;
+}
+
+.terms-text {
+  margin: 0;
+  padding: 0.75rem;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 0.82rem;
+  overflow-x: auto;
+  white-space: pre;
 }

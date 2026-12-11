@@ -21,6 +21,8 @@ export const ENGINE_HASH = "22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a
 export const CAMPAIGN_ID = "c1".repeat(28);
 export const TOKEN_POLICY = "ab".repeat(28);
 export const TOKEN_NAME = "4d494e"; // "MIN"
+/** Any 32 bytes serve as a campaign's terms hash in the tests. */
+export const TERMS_HASH = "7e".repeat(32);
 
 const DAY = 86_400_000;
 
@@ -31,6 +33,7 @@ export function campaignDatum(f: Partial<CampaignDatum> = {}): CampaignDatum {
     operator: { kind: "key", hash: OWNER_KEY },
     rewardPolicy: TOKEN_POLICY,
     rewardName: TOKEN_NAME,
+    terms: TERMS_HASH,
     budget: 1_000_000n,
     window: 3_600_000,
     vestDuration: 30 * DAY,
