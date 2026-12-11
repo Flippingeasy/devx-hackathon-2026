@@ -2,6 +2,7 @@
   "name": "devx-hackathon-2026-frontend",
   "version": "0.0.0",
   "description": "Web app for the incentive campaign engine on Cardano preprod",
+  "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "engines": {

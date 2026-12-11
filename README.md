@@ -232,3 +232,8 @@ Everything in this repository was written during the hackathon, except:
   comes from AlphaGrowth's audit.
 
 The code was written with the help of Claude Code, as the commit trailers show.
+
+## Licence
+
+[Apache-2.0](LICENSE), the licence ContractsLibrary uses. Copyright 2026
+Flippingeasy.

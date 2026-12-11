@@ -2,6 +2,7 @@
   "name": "devx-hackathon-2026-off-chain",
   "version": "0.0.0",
   "description": "Off-chain incentive campaign engine (MeshJS + contracts-library Settings and vesting) for devx-hackathon-2026 — importable as a library",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
   "module": "./dist/index.js",
