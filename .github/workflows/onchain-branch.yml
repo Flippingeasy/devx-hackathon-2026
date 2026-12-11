@@ -1,0 +1,36 @@
+# Compiles and tests the validators on this work-in-progress branch.
+name: on-chain (branch)
+
+on:
+  push:
+    branches: [review-fixes]
+
+permissions:
+  contents: read
+
+jobs:
+  aiken:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: aiken-lang/setup-aiken@v1
+        with:
+          version: v1.1.24
+      - name: Format
+        run: cd on-chain && aiken fmt
+      - name: Check
+        run: cd on-chain && aiken check > ../check.txt 2>&1; code=$?; grep -vE '^\s+("|\{|\}|\]|\[)' ../check.txt | tail -n 150; exit $code
+      - name: Build
+        if: always()
+        run: cd on-chain && aiken build && cp plutus.json ../blueprint/plutus.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: on-chain
+          path: |
+            on-chain/lib
+            on-chain/validators
+            blueprint/plutus.json
+            check.txt
+          retention-days: 3
