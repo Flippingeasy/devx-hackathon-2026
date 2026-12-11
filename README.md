@@ -184,6 +184,7 @@ rewards the holders of `DEMO-LP` in test ada, pro-rata to balance × time:
 | Claim another holder's reward for them, as a relayer | `4f72b1446c5139c76ddc7d2a26151db4e07b3b80819910ed4b974e553ab1125b` |
 | Withdraw what has vested, through the library's vesting contract | `89c195d53054f4562bde8d0480a47296de36edeea3879e093f684fc0c087af35` |
 | Post epoch 3 (90 test ada, four rewards, after a new holder joined) | `99f9c769e82980a74e5cdaa7c56d07ecbcaf9c39ad26e162c6eca5e992bed54e` |
+| Post epoch 4 (100 test ada, five rewards) | `5c878cf4f544205e643f26ebb161e2608df69aaccb5832b6ac5c7f796231cb28` |
 
 **Short campaign** `1c5f1fa8edbc0901418f180553333a9d2b28316ab7765b14e89db96d`
 had a 30-minute claim deadline, so that its whole life could run in a day:
