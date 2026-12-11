@@ -22,9 +22,11 @@ second-lowest of its 25 categories. It found tools that hand out tokens, but
 none that offers campaign configuration, on-chain attribution of rewards to a
 campaign, verifiable reward accounting or public campaign reporting.
 
-This project builds all four. A campaign's terms live on chain. Every reward
-is paid from a shard that names its campaign and epoch. The reward lists are
-published and bound to the chain by their roots, so anyone can recompute them.
+This project builds all four. A campaign's budget, schedule and a hash of its
+reward terms live on chain. Every reward is paid from a shard that names its
+campaign and epoch. The reward lists are published and bound to the chain by
+their roots, and anyone with balance snapshots can recompute an epoch under the
+campaign's terms.
 And the web app and the `report` command reconcile what each campaign funded,
 allocated and paid against the balances that earned it. What it does not do yet
 is prove on chain which deposits a campaign attracted; that is the next step.
@@ -33,13 +35,13 @@ is prove on chain which deposits a campaign attracted; that is the next step.
 
 | Step | Who | What happens on chain |
 |---|---|---|
-| Create | Funder | Locks the budget with the campaign's terms and pays the fee. A campaign NFT marks the UTxO as genuine. |
+| Create | Funder | Locks the budget with the campaign's schedule and a hash of its reward terms, and pays the fee. A campaign NFT marks the UTxO as genuine. |
 | Post epoch | Operator | Moves part of the budget into up to 16 shards. Each shard holds a Merkle sum root, the total it commits to, and a bitmap of paid leaves. |
-| Veto | Funder or guardian | Before the window closes, burns a shard and refunds it in full. |
+| Veto | Funder or guardian | Before the window closes, burns a shard, or a whole epoch at once, and refunds it in full. |
 | Claim | Anyone | After the window, proves leaves against a shard's root. Each leaf pays once, into a vesting UTxO for its beneficiary. |
 | Withdraw | Beneficiary | Withdraws vested funds with ContractsLibrary's own vesting claim. |
 | Reclaim | Anyone | After the claim deadline, returns what was never claimed to the funder. |
-| Top up, close | Funder | Adds budget (and pays the fee on it), or withdraws the unallocated budget. |
+| Top up, close | Funder | Adds budget (and pays the fee on it), or closes the campaign and gets the unallocated budget back. |
 
 What the validator guarantees, each with tests:
 
@@ -53,7 +55,13 @@ What the validator guarantees, each with tests:
 - **Fees on chain.** The fee is rounded up and paid in the deposit transaction.
   The rate comes from Settings, and the engine never charges more than 10%.
 - **Nothing skimmed.** A continuing UTxO keeps everything it held, less exactly
-  what the action pays out.
+  what the action pays out, and a refund returns everything.
+- **Late claims are safe.** The funder cannot take back a vesting reward until
+  the claim deadline and a grace period have both passed.
+- **One payment, one input.** Fees, refunds and payouts are tagged with the
+  input they answer for, so no output can be counted twice, even across two
+  deployments of the engine. A claim shares its transaction with no other
+  script.
 - **Pausing is safe.** A pause stops new money and new epochs. Claims, vetoes,
   reclaims and closing always stay available.
 
@@ -94,11 +102,17 @@ recipes in `off-chain/Justfile`:
 ```bash
 just -f off-chain/Justfile settings-init --fee-bps 200 --min-window 1h
 just -f off-chain/Justfile deploy-ref
-just -f off-chain/Justfile campaign-create --budget 500000000 --window 1h --vest 30d --deadline +90d
+# A campaign rewarding the holders of <asset> (POLICY.NAME, both hex):
+just -f off-chain/Justfile campaign-create --budget 500000000 --asset <asset> --window 1h --vest 30d --deadline +90d
+# Through the epoch, record who holds the asset; then split the epoch's budget:
+just -f off-chain/Justfile snapshot <asset>
 just -f off-chain/Justfile allocate snapshots.json --budget 100000000 --out allocations.json
 just -f off-chain/Justfile epoch-post <campaign> allocations.json
-just -f off-chain/Justfile verify-epoch epochs/<campaign>/epoch-0.json
+# Anyone can check the epoch against the snapshots and the campaign's terms:
+just -f off-chain/Justfile verify-epoch epochs/<campaign>/epoch-0.json --snapshots snapshots.json
+# After the challenge window:
 just -f off-chain/Justfile claim epochs/<campaign>/epoch-0.json
+just -f off-chain/Justfile withdraw
 just -f off-chain/Justfile report
 ```
 
@@ -118,7 +132,12 @@ just -f off-chain/Justfile report
 - **On-chain:** unit tests for every action and for the attacks each rule
   exists to stop, including double claims, forged amounts, altered vesting
   terms, early claims, short fees, skimmed funds and one output serving two
-  shards.
+  shards. Property tests run the Merkle tree, the bitmap, the fee and claims
+  over random inputs.
+- **Independent review:** a second reviewer, an AI agent given only the code
+  and the spec, reported seven issues, each demonstrated by a test that the
+  validator then accepted. All are fixed, and every one is kept as a
+  regression test in the last section of `on-chain/validators/engine.ak`.
 - **Off-chain:** every transaction is built and run against the compiled
   validator. Further tests cover the Merkle tree (checked against the Aiken
   implementation by a shared test vector), the data encodings and the reward
@@ -133,6 +152,10 @@ just -f off-chain/Justfile report
 
 Deployed on 10 December 2026. `frontend/src/deployment.json`,
 `off-chain/settings.json` and `off-chain/engine.json` point at it.
+
+This deployment runs the validator as it stood before the review fixes and the
+campaign terms of 11 December, so the current code does not drive it. It will
+be replaced by a deployment of the current validator, and this section with it.
 
 | What | Value |
 |---|---|
