@@ -33,6 +33,15 @@ function fromJsonText(text: string): string | null {
 }
 
 export function errorMessage(error: unknown): string {
+  // A wallet extension that restarted (after an update, a network switch or a
+  // new wallet) leaves this page holding a dead connection to it.
+  const named = error as { name?: unknown; message?: unknown } | null;
+  const raw = `${typeof named?.name === "string" ? named.name : ""} ${
+    typeof named?.message === "string" ? named.message : typeof error === "string" ? error : ""
+  }`;
+  if (/RemoteApiShutdown|was shutdown|can no longer be used|Extension context invalidated/i.test(raw)) {
+    return "The wallet extension restarted while this page was open. Reload the page, then connect again.";
+  }
   const code = (error as { code?: unknown } | null)?.code;
   if (code === "SIGN_DECLINED" || code === 2) return "The transaction was not signed: the wallet declined.";
   if (code === "MISSING_SIGNATURES") return "The wallet did not sign for every key the transaction needs.";

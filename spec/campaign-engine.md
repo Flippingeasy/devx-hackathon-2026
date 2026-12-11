@@ -1,4 +1,4 @@
-# Incentive campaign engine
+# Sluice: the incentive campaign engine
 
 An incentive campaign engine for Cardano. A funder locks a reward budget. An
 operator computes each epoch's rewards off-chain and publishes them as Merkle

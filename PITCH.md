@@ -1,4 +1,4 @@
-# Pitch: an incentive campaign engine for Cardano
+# Pitch: Sluice, an incentive campaign engine for Cardano
 
 ## The gap
 - **The measurement.** AlphaGrowth's *Cardano DeFi Ecosystem Audit* (18 September 2026) scores Cardano's incentive and points infrastructure **28.8 out of 100**, against 90 for Ethereum. That is the second-lowest of its 25 categories.

@@ -1,4 +1,6 @@
-# Incentive campaign engine for Cardano
+# Sluice
+
+An incentive campaign engine for Cardano: reward campaigns you can verify.
 
 An entry for the Cardano DevX Hackathon 2026, generated with
 [cardano-init](https://github.com/input-output-hk/cardano-init) and built on

@@ -1,6 +1,6 @@
 # Frontend
 
-A web app for the incentive campaign engine on Cardano **preprod**. It lists
+The web app of Sluice, the incentive campaign engine, on Cardano **preprod**. It lists
 campaigns and their epochs, lets you claim rewards from published epoch files,
 withdraw vested rewards, and create, top up, veto, reclaim and close. It is
 built with Vite, React and `@meshsdk/core` 2.0.1, connects to CIP-30 browser

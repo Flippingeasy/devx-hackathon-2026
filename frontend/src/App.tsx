@@ -63,7 +63,7 @@ function Brand() {
         <circle cx="16" cy="21.5" r="2.2" fill="#fff" />
       </svg>
       <span className="brand-name">
-        <span className="brand-title">Incentive Campaigns</span>
+        <span className="brand-title">Sluice</span>
         <small>Cardano preprod</small>
       </span>
     </a>

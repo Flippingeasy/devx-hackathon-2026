@@ -21,6 +21,6 @@ against: if the code and the spec disagree, one of them is wrong.
 
 ## Documents
 
-- [`campaign-engine.md`](campaign-engine.md): the incentive campaign engine.
+- [`campaign-engine.md`](campaign-engine.md): Sluice, the incentive campaign engine.
   Its actors, assets, datums, redeemers and byte formats, each transaction's
   rules, the invariants, and the limits of what it guarantees.
