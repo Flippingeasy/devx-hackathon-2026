@@ -1,0 +1,33 @@
+{
+  "period": {
+    "start": 1796988937000,
+    "end": 1796989173000
+  },
+  "balanceDays": "31.458",
+  "allocations": [
+    {
+      "beneficiary": {
+        "kind": "key",
+        "hash": "48742628bad128e6072c9b6ca5dc5d6385df5fdd72b7558ee8c8f8f1"
+      },
+      "address": "addr_test1qpy8gf3ghtgj3es89jdkefwut43cth6lm4etw4vwary03u2qfnmqfcvm9xp0ddap0kajvd00qsz9cyw6rxj4qj40xncqes4f69",
+      "amount": "30537159"
+    },
+    {
+      "beneficiary": {
+        "kind": "key",
+        "hash": "523fa07fb1a6c7959a351d642ebd3782f0a21a00986939623c57d2ff"
+      },
+      "address": "addr_test1qpfrlgrlkxnv09v6x5wkgt4ax7p0pgs6qzvxjwtz83ta9lm0mcste63egp2g6l8hlfy6mhjhu52sxgpn7w442yfrefzsxy2d5c",
+      "amount": "26048565"
+    },
+    {
+      "beneficiary": {
+        "kind": "key",
+        "hash": "ab150266f8bb8ca5ffafc658e41f764c74d3c5c83681cfc87f891c56"
+      },
+      "address": "addr_test1qz432qnxlzacef0l4lr93eqlwex8f579eqmgrn7g07y3c4jjcc7243m045hfl653tvtmtuxkvgp77a8tv88v2yauegsq5gknp4",
+      "amount": "43414276"
+    }
+  ]
+}

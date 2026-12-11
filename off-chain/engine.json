@@ -1,7 +1,8 @@
 {
   "referenceScript": {
-    "txHash": "9b2ee0e06c820a5974e31dc72834dae3d8b3dfd5a6f765d9b72ccd5ad745a011",
+    "txHash": "957bc78c76ed884dd3bfc75012a8dfe86debe8a94da0ac3533decce27274b7d4",
     "outputIndex": 0
   },
-  "settingsPolicy": "4db51187d6171e87aa4a98500b17c9006336434a52c8bffc3d11b8ca"
+  "settingsPolicy": "4db51187d6171e87aa4a98500b17c9006336434a52c8bffc3d11b8ca",
+  "engineHash": "e1f26c0de7cbc4dde752d54eb407c4a1bf2e6cec1f8a418e4047c4e0"
 }

@@ -150,40 +150,52 @@ just -f off-chain/Justfile report
 
 ## Preprod deployment
 
-Deployed on 10 December 2026. `frontend/src/deployment.json`,
-`off-chain/settings.json` and `off-chain/engine.json` point at it.
-
-This deployment runs the validator as it stood before the review fixes and the
-campaign terms of 11 December, so the current code does not drive it. It will
-be replaced by a deployment of the current validator, and this section with it.
+Deployed on 11 December 2026 from the current validator.
+`frontend/src/deployment.json`, `off-chain/settings.json` and
+`off-chain/engine.json` point at it.
 
 | What | Value |
 |---|---|
-| Engine script hash and policy ID | `cb4e005c1033f66f3e2468f45183c19652e44d2700b4bf26fea18528` |
-| Engine address | `addr_test1wr95uqzuzqelvme7y350g5vrcxt99ezdyuqtf0exl6sc22q9zgsf6` |
-| Engine reference script | `9b2ee0e06c820a5974e31dc72834dae3d8b3dfd5a6f765d9b72ccd5ad745a011#0` |
+| Engine script hash and policy ID | `e1f26c0de7cbc4dde752d54eb407c4a1bf2e6cec1f8a418e4047c4e0` |
+| Engine address | `addr_test1wrslymqdul9ufh082t25adq8cjsm7tnvas0c5svwgprufcqqf47cg` |
+| Engine reference script | `957bc78c76ed884dd3bfc75012a8dfe86debe8a94da0ac3533decce27274b7d4#0` |
 | Settings policy ID (token name `settings`) | `4db51187d6171e87aa4a98500b17c9006336434a52c8bffc3d11b8ca` |
 | Settings address | `addr_test1wpxm2yv86ct3apa2f2v9qzcheyqxxdjrfffv30lu85gm3js5ntdxz` |
 | Linear vesting script hash (ContractsLibrary) | `22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1` |
 | Linear vesting address | `addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq` |
 | Demo token `DEMO-LP` policy ID | `600af10edd5d1cbc6f3623e57267d631b9258219bf47d30d562a1fd6` |
+| Terms hash of both campaigns | `8dacd8f013c8d28372087b551e30f99569974eef3c2d7f0f4aef344110b9ab0f` |
 
-A first campaign, `854a52252bf5ecbdcf425e997ac00401ab03b0f4b3a74910742a19fd`,
-rewards the holders of `DEMO-LP` in test ada:
+**Showcase campaign** `9b2383d1c356361c4f4f30b5f084b2b67bcaf39dde427c921aa35f5a`
+rewards the holders of `DEMO-LP` in test ada, pro-rata to balance × time:
 
 | Step | Transaction |
 |---|---|
-| Launch Settings | `83a13f6426036db4e9f16da15208e3edc0989fa21a0e46e3a8482b6cd40990c7` |
-| Mint the demo token to three holders | `59750e098bfb50de646ce6271d503ede2e05be5ea290f6495eb75068dd3e9dbb` |
-| Create the campaign (500 test ada) | `0e0ed4bcaf0830a493b844f0674f12a583f6ba93b139df0b75f8ab5673824369` |
-| Post epoch 0 (100 test ada, three rewards) | `8ea2f6975b7ddb85bba1f64cba11b9a7287edd9c38a0ae1f357658c4750dd3d8` |
-| Claim one reward into vesting | `706c195b78eb5f4b12484bb240bf510378efac98a5e6e8f0d83f185800db5ab1` |
+| Launch Settings (10 December) | `83a13f6426036db4e9f16da15208e3edc0989fa21a0e46e3a8482b6cd40990c7` |
+| Create the campaign (1,000 test ada, with its terms hash) | `3f332f4472416738ccb353c8c7018016849b68b481aee1f7a59ab9d89bf1c009` |
+| Mint 2,000 more `DEMO-LP` to one holder, between two snapshots | `13cbe8c0cdff051d9d48398146780f4bd18794b55bf800479c63733d3922704a` |
+| Post epoch 0 (100 test ada, three rewards) | `ac8221348cfc5d407ab2b417e2b3f4fc500b593a8943a692dcac599e21e97312` |
+| Post epoch 1 with two amounts altered on purpose | `795737e8aecf68ef99d9330333343f65ef5fb1e37e05f1ad93d12e6a431a47d2` |
+| The watcher flags both amounts and vetoes epoch 1 | `b3f167bd65be6add2156535716d6a8626ef9e4c46486f37ddc340e5ac76b8f36` |
+| Post the honest split as epoch 2 (80 test ada) | `4cef5466fe332a21aeddab2a98002d04e8307b81b733ee0cf8589e53d4a85f49` |
 
-The epoch's rewards came from two holder snapshots, in
-[`demo/snapshots.json`](demo/snapshots.json); the split is in
-[`demo/allocations.json`](demo/allocations.json), and the published epoch file
-is `frontend/public/epochs/854a52252bf5-epoch-0.json`. Two rewards are still
-unclaimed.
+**Short campaign** `1c5f1fa8edbc0901418f180553333a9d2b28316ab7765b14e89db96d`
+has a 30-minute claim deadline, so its whole life can run in an hour:
+
+| Step | Transaction |
+|---|---|
+| Create the campaign (60 test ada) | `9d29637e89d69d93a1405c31e7246f823994f7647d8e23a840a733048a92eb13` |
+| Post epoch 0 (30 test ada) | `336f999eaa3ac9a95b92b8d66c511c147a6381ed9350620bcbeb36e997c3bc0e` |
+
+Still to run on this deployment: claims, a withdrawal from vesting, and the
+short campaign's reclaim and close.
+
+[`demo/`](demo/README.md) holds the snapshots and splits behind every epoch,
+with the commands to recompute them.
+
+An earlier deployment of 10 December (engine
+`cb4e005c1033f66f3e2468f45183c19652e44d2700b4bf26fea18528`) ran the validator
+as it stood before the review fixes. It is superseded.
 
 ## Team
 

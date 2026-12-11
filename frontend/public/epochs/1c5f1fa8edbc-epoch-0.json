@@ -1,12 +1,13 @@
 {
-  "campaign": "854a52252bf5ecbdcf425e997ac00401ab03b0f4b3a74910742a19fd",
+  "campaign": "1c5f1fa8edbc0901418f180553333a9d2b28316ab7765b14e89db96d",
   "epoch": 0,
-  "total": "100000000",
+  "terms": "8dacd8f013c8d28372087b551e30f99569974eef3c2d7f0f4aef344110b9ab0f",
+  "total": "30000000",
   "shards": [
     {
       "shard": 0,
-      "root": "896b29eb6d23fcb9877d39cb60e5a87bb9d48effc897e0e67652d4d7ad6fe32d",
-      "total": "100000000",
+      "root": "ef01fbbb224900a6093c54e11cc8ea5372e53275472d8d658389eb6666b2e3fe",
+      "total": "30000000",
       "leaves": [
         {
           "index": 0,
@@ -15,16 +16,16 @@
             "hash": "48742628bad128e6072c9b6ca5dc5d6385df5fdd72b7558ee8c8f8f1"
           },
           "address": "addr_test1qpy8gf3ghtgj3es89jdkefwut43cth6lm4etw4vwary03u2qfnmqfcvm9xp0ddap0kajvd00qsz9cyw6rxj4qj40xncqes4f69",
-          "amount": "20000000",
+          "amount": "9706644",
           "proof": [
             {
-              "hash": "d9738116b17e6b303986705d858619a7d08304924ffe3068cbff69dc2b284b1d",
-              "sum": "30000000",
+              "hash": "58367bbaf0f1fadf3390727f9165addcfe9555414092fd103b6ff292d1ba9e62",
+              "sum": "7610008",
               "left": false
             },
             {
-              "hash": "69e4100d7ac8fcfe61409edd2358b9a3589e22ae6fab9b5ad40290fdd8eaa730",
-              "sum": "50000000",
+              "hash": "a45463898914407f6a7677ab615515dd9cf0c54469587fb6d4b98b689a3a837c",
+              "sum": "12683348",
               "left": false
             }
           ]
@@ -36,16 +37,16 @@
             "hash": "523fa07fb1a6c7959a351d642ebd3782f0a21a00986939623c57d2ff"
           },
           "address": "addr_test1qpfrlgrlkxnv09v6x5wkgt4ax7p0pgs6qzvxjwtz83ta9lm0mcste63egp2g6l8hlfy6mhjhu52sxgpn7w442yfrefzsxy2d5c",
-          "amount": "30000000",
+          "amount": "7610008",
           "proof": [
             {
-              "hash": "6480d00ad635e0cb9bcdacbcfc042a513038b28c4d603f08b135c9dbe26a736f",
-              "sum": "20000000",
+              "hash": "1db62b6c0edf95e60d1be2609ee1e53d3e976f6321468487455b0d6a734eaf15",
+              "sum": "9706644",
               "left": true
             },
             {
-              "hash": "69e4100d7ac8fcfe61409edd2358b9a3589e22ae6fab9b5ad40290fdd8eaa730",
-              "sum": "50000000",
+              "hash": "a45463898914407f6a7677ab615515dd9cf0c54469587fb6d4b98b689a3a837c",
+              "sum": "12683348",
               "left": false
             }
           ]
@@ -57,11 +58,11 @@
             "hash": "ab150266f8bb8ca5ffafc658e41f764c74d3c5c83681cfc87f891c56"
           },
           "address": "addr_test1qz432qnxlzacef0l4lr93eqlwex8f579eqmgrn7g07y3c4jjcc7243m045hfl653tvtmtuxkvgp77a8tv88v2yauegsq5gknp4",
-          "amount": "50000000",
+          "amount": "12683348",
           "proof": [
             {
-              "hash": "e2a011ad05b92d41a15e54cef666e9a7f730d92d3d6adaee06632f9ec616ec4b",
-              "sum": "50000000",
+              "hash": "b5c977fd2529ead71c84b8b51e7cd53ebf708ee60a8764c3813bffcf2d58353f",
+              "sum": "17316652",
               "left": true
             }
           ]
@@ -70,8 +71,8 @@
     }
   ],
   "period": {
-    "start": 1796931859000,
-    "end": 1796931934000
+    "start": 1796988977000,
+    "end": 1796989173000
   },
-  "balanceDays": "8.680"
+  "balanceDays": "26.828"
 }

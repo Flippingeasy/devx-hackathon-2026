@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "name": "Holders of DEMO-LP",
+  "asset": "600af10edd5d1cbc6f3623e57267d631b9258219bf47d30d562a1fd6.44454d4f2d4c50",
+  "exclude": [],
+  "weight": "balance-time",
+  "epoch": "1d",
+  "snapshots": "1h"
+}
