@@ -191,6 +191,8 @@ export type Epoch = {
   /** Campaign id, hex. */
   campaign: string;
   epoch: number;
+  /** The hash of the terms the campaign commits to (its datum's `terms`), when recorded. */
+  terms?: string;
   /** Σ shard totals. */
   total: bigint;
   shards: EpochShard[];
@@ -207,6 +209,8 @@ export function buildEpoch(input: {
   campaign: string;
   epoch: number;
   allocations: Allocation[];
+  /** The campaign's terms hash, recorded in the file. */
+  terms?: string;
   period?: { start: number; end: number };
   balanceDays?: string;
   maxLeaves?: number;
@@ -244,6 +248,7 @@ export function buildEpoch(input: {
   return {
     campaign: input.campaign,
     epoch: input.epoch,
+    ...(input.terms !== undefined && { terms: input.terms.toLowerCase() }),
     total: shards.reduce((acc, s) => acc + s.total, 0n),
     shards,
     ...(input.period && { period: input.period }),
@@ -375,9 +380,13 @@ export function epochToJson(epoch: Epoch): string {
 export function epochFromJson(text: string): Epoch {
   const json = asObject(JSON.parse(text), "epoch file");
   const period = json.period === undefined ? undefined : asObject(json.period, "period");
+  if (json.terms !== undefined && !/^[0-9a-fA-F]{64}$/.test(String(json.terms))) {
+    throw new Error("terms: expected the 32-byte hash of the campaign's terms, in hex");
+  }
   return {
     campaign: asHex(json.campaign, "campaign"),
     epoch: asNumber(json.epoch, "epoch"),
+    ...(json.terms !== undefined && { terms: String(json.terms).toLowerCase() }),
     total: asBigInt(json.total, "total"),
     shards: asArray(json.shards, "shards").map((value, i) => {
       const s = asObject(value, `shards[${i}]`);

@@ -1,5 +1,7 @@
 import { type Credential, paymentCredentialOf } from "./engine/data.js";
 import type { RewardAsset } from "./engine/builders.js";
+import { assetText } from "./engine/snapshots.js";
+import type { Terms } from "./engine/terms.js";
 
 // Parsers for the CLI's arguments (./cli.ts). Kept apart from the CLI so they
 // can be tested without running it.
@@ -64,6 +66,46 @@ export function parseRecipient(text: string): { address: string; quantity: bigin
     throw new Error(`Not a recipient: ${text} (ADDR=QTY, a bech32 address and a positive quantity)`);
   }
   return { address, quantity: BigInt(quantity) };
+}
+
+/** An asset name (hex) as text, when it is printable UTF-8. */
+export function readableAssetName(hex: string): string | undefined {
+  if (hex === "") return undefined;
+  try {
+    const bytes = new Uint8Array(hex.match(/../g)!.map((b) => parseInt(b, 16)));
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return /^[\p{L}\p{N}\p{P}\p{S} ]+$/u.test(text) ? text : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Campaign terms from command-line options: `--asset POLICY.NAME` (hex),
+ * `--name TEXT` (default "Holders of <asset name>"), `--exclude CRED`
+ * (repeatable), `--epoch DUR` and `--snapshots DUR` (informational).
+ */
+export function termsFromOptions(options: {
+  asset: string;
+  name?: string;
+  exclude?: string[];
+  epoch?: string;
+  snapshots?: string;
+}): Terms {
+  const asset = parseAsset(options.asset);
+  // A typo fails here, before anything is published.
+  if (options.epoch !== undefined) parseDuration(options.epoch);
+  if (options.snapshots !== undefined) parseDuration(options.snapshots);
+  const name = options.name ?? `Holders of ${readableAssetName(asset.assetName) ?? assetText(asset)}`;
+  return {
+    version: 1,
+    name,
+    asset: assetText(asset),
+    exclude: (options.exclude ?? []).map(parseCredential),
+    weight: "balance-time",
+    ...(options.epoch !== undefined && { epoch: options.epoch }),
+    ...(options.snapshots !== undefined && { snapshots: options.snapshots }),
+  };
 }
 
 /** A whole, non-negative number. */

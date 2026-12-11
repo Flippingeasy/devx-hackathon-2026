@@ -66,6 +66,10 @@ deploy-ref *args: _install
 # Create a campaign funded by your wallet. Options: --budget N (required)
 # --reward lovelace|POLICY.NAME --window DUR --vest DUR --grace DUR
 # --deadline WHEN (POSIX ms, ISO date or +DUR) --operator CRED --owner ADDR.
+# The campaign commits to its terms, one of: --terms FILE, or --asset
+# POLICY.NAME (whose holders qualify) with --name TEXT, --exclude CRED
+# (repeatable), --epoch DUR, --snapshots DUR. The terms are written to
+# terms/<hash>.json, to publish, and the hash goes on chain.
 campaign-create *args: _install
     npx tsx src/cli.ts campaign-create {{args}}
 
@@ -74,7 +78,8 @@ top-up campaign amount: _install
     npx tsx src/cli.ts top-up {{campaign}} {{amount}}
 
 # Split an epoch budget pro-rata to balance × time from a snapshots file and
-# write the allocations. Options: --budget N --out FILE.
+# write the allocations. Options: --budget N --out FILE --terms FILE (refuse
+# snapshots of another asset, or with other exclusions, than the terms').
 allocate snapshots *args: _install
     npx tsx src/cli.ts allocate {{snapshots}} {{args}}
 
@@ -89,21 +94,26 @@ epoch-post campaign allocations *args: _install
 claim epoch *args: _install
     npx tsx src/cli.ts claim {{epoch}} {{args}}
 
-# Veto the pending shards of an epoch. Options: --shard I --as owner|guardian.
+# Veto the pending shards of an epoch, all in one transaction, each refunded
+# in full to the funder. Options: --shard I (only that one) --as owner|guardian.
 veto campaign epoch *args: _install
     npx tsx src/cli.ts veto {{campaign}} {{epoch}} {{args}}
 
-# Return the funds of every shard past its claim deadline to the funder.
-# Option: --epoch N.
+# Return the funds of every shard past its claim deadline to the funder, up
+# to 16 shards per transaction. Option: --epoch N.
 reclaim campaign *args: _install
     npx tsx src/cli.ts reclaim {{campaign}} {{args}}
 
-# Close a campaign and withdraw its unallocated budget. Option: --to ADDR.
-close campaign *args: _install
-    npx tsx src/cli.ts close {{campaign}} {{args}}
+# Close a campaign: its NFT burns and everything it holds (the unallocated
+# budget and its deposit) goes back to the funder's address.
+close campaign: _install
+    npx tsx src/cli.ts close {{campaign}}
 
 # The watcher: recompute every root of an epoch file and compare it with the
-# chain; exits non-zero on a mismatch. Options: --veto --as owner|guardian.
+# chain; with --snapshots FILE, also recompute every amount from those
+# snapshots under the campaign's terms (--terms FILE, default
+# terms/<hash>.json) and compare each leaf. Exits non-zero on any mismatch.
+# Options: --veto (veto wrong shards still in their window) --as owner|guardian.
 verify-epoch epoch *args: _install
     npx tsx src/cli.ts verify-epoch {{epoch}} {{args}}
 
@@ -112,15 +122,20 @@ verify-epoch epoch *args: _install
 report *args: _install
     npx tsx src/cli.ts report {{args}}
 
-# Read every holder of <asset> (POLICY.NAME, both hex) now and append the
-# snapshot to a snapshots file for allocate. A file's period runs from its
-# first snapshot to its latest, so run this when the epoch starts, on a
-# schedule while it runs, and when it ends, with a new file per epoch.
-# Needs a provider, not a wallet. Options: --out FILE (default
-# snapshots.json), --exclude CRED (repeatable: allocate skips it, a pool
-# script say; kept in the file), --allow-empty.
-snapshot asset *args: _install
-    npx tsx src/cli.ts snapshot --asset {{asset}} {{args}}
+# Read every holder of an asset now and append the snapshot to a snapshots
+# file for allocate. <what> is the asset (POLICY.NAME, both hex), or a
+# campaign's terms file (*.json), which gives the asset and the exclusions.
+# A file's period runs from its first snapshot to its latest, so run this
+# when the epoch starts, on a schedule while it runs, and when it ends, with
+# a new file per epoch. Needs a provider, not a wallet. Options: --out FILE
+# (default snapshots.json), --exclude CRED (with an asset; repeatable:
+# allocate skips it, a pool script say; kept in the file), --allow-empty.
+snapshot what *args: _install
+    #!/usr/bin/env sh
+    case "{{what}}" in
+      *.json) exec npx tsx src/cli.ts snapshot --terms "{{what}}" {{args}} ;;
+      *) exec npx tsx src/cli.ts snapshot --asset "{{what}}" {{args}} ;;
+    esac
 
 # Mint a demo token under a policy only your wallet can sign for, and pay it
 # out in the same transaction: --to ADDR=QTY, repeatable. Prints the asset as
@@ -128,6 +143,13 @@ snapshot asset *args: _install
 #   just demo-token DEMO-LP --to addr_test1…=1000 --to addr_test1…=250
 demo-token name *args: _install
     npx tsx src/cli.ts demo-token --name '{{name}}' {{args}}
+
+# Your vesting rewards: list every position whose beneficiary is your wallet's
+# key (vested, withdrawable now, still locked), and withdraw what has vested
+# from the first, the one that finishes vesting first. --all withdraws from
+# every one, a transaction each.
+withdraw *args: _install
+    npx tsx src/cli.ts withdraw {{args}}
 
 clean:
     @rm -rf node_modules dist

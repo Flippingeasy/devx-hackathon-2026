@@ -28,15 +28,19 @@ import {
   type ClaimItem,
   claimVestingDatumToData,
   type Credential,
+  credentialOk,
   type EngineParams,
   engineDatumFromCbor,
   engineDatumToData,
+  isPointerAddress,
   mintActionToData,
   type OutRef,
+  paymentCredentialOf,
   type PlutusAddress,
   type ShardDatum,
   type ShardSpec,
   spendActionToData,
+  tagToData,
 } from "./data.js";
 import { verify } from "./merkle.js";
 import { MAX_LEAVES, MAX_SHARDS } from "./rewards.js";
@@ -128,6 +132,12 @@ export function readShard(input: UtxoInput, engine: EngineScript): ShardUtxo {
     throw new Error("The shard UTxO does not hold its shard token");
   }
   return { utxo, datum: datum.shard };
+}
+
+/** A shard already read (`readShard`), or a UTxO to read as one. */
+export function asShard(input: ShardUtxo | UtxoInput, engine: EngineScript): ShardUtxo {
+  const isRead = typeof input === "object" && input !== null && "utxo" in input && "datum" in input;
+  return isRead ? (input as ShardUtxo) : readShard(input as UtxoInput, engine);
 }
 
 // ---------------------------------------------------------------------------
@@ -276,12 +286,20 @@ export type CreateCampaignArgs = {
   /** Posts epoch roots. */
   operator: Credential;
   reward: RewardAsset;
+  /**
+   * blake2b-256 of the campaign's published terms file (`termsHash` in
+   * ./terms.ts), 64 hex chars. The campaign commits to it for good.
+   */
+  terms: string;
   budget: bigint;
   /** Challenge window per epoch, in ms (at least Settings' `min_window`). */
   window: number;
   /** Length of each claim's vesting, in ms. */
   vestDuration: number;
-  /** After vest end + grace the funder may recover unclaimed vesting, in ms. */
+  /**
+   * In ms: once both a claim's vesting and the claim deadline have passed, and
+   * then this much, the funder may recover what a claimant never withdrew.
+   */
   recoveryGrace: number;
   /** POSIX ms; after it, unclaimed shard funds can be returned to the funder. */
   claimDeadline: number;
@@ -307,13 +325,23 @@ export async function createCampaign(
   check(!params.paused, "The protocol is paused: no new campaigns");
   check(args.budget > 0n, "The budget must be positive");
   check(
-    Number.isSafeInteger(args.window) && args.window >= params.minWindow,
-    `The window must be at least ${params.minWindow} ms`,
+    Number.isSafeInteger(args.window) && args.window > 0 && args.window >= params.minWindow,
+    `The window must be positive and at least ${params.minWindow} ms: an epoch with no window could never be vetoed`,
   );
   check(args.vestDuration > 0, "The vesting duration must be positive");
   check(args.recoveryGrace > 0, "The recovery grace must be positive");
   check(policyId !== ctx.engine.hash, "The reward cannot be an engine token");
   check(policyId !== "" || assetName === "", "Ada has an empty asset name");
+  check(/^[0-9a-fA-F]{64}$/.test(args.terms), "The terms hash must be 32 bytes of hex (see termsHash)");
+  // Refunds and payouts go to the owner's exact address, and only the operator
+  // can post: a malformed one would lock the funds for good.
+  check(credentialOk(args.operator), "The operator must be a key or script credential of 28 bytes");
+  check(!isPointerAddress(args.owner), "The owner's address cannot be a pointer address");
+  const owner = addressFromBech32(args.owner);
+  check(
+    credentialOk(owner.payment) && (owner.stake === null || (owner.stake.kind === "inline" && credentialOk(owner.stake.credential))),
+    "The owner's address must hold 28-byte credentials",
+  );
 
   const until = slotStart(ctx.builder, args.now + (args.ttlMs ?? DEFAULT_TTL_MS));
   check(
@@ -333,10 +361,11 @@ export async function createCampaign(
   const id = campaignId(seed);
   const datum: CampaignDatum = {
     id,
-    owner: addressFromBech32(args.owner),
-    operator: args.operator,
+    owner,
+    operator: { kind: args.operator.kind, hash: args.operator.hash.toLowerCase() },
     rewardPolicy: policyId,
     rewardName: assetName,
+    terms: args.terms.toLowerCase(),
     budget: args.budget,
     window: args.window,
     vestDuration: args.vestDuration,
@@ -378,6 +407,8 @@ export async function createCampaign(
         payTo(pp, {
           address: addressToBech32(params.feeAddress, ctx.builder.network.networkId),
           value: adjust({}, unit, fee),
+          // The fee answers for the seed.
+          datum: { type: "inline", data: tagToData(seed) },
           label: "fee",
         }),
       validity({ until }),
@@ -437,6 +468,8 @@ export async function topUp(
         payTo(pp, {
           address: addressToBech32(params.feeAddress, ctx.builder.network.networkId),
           value: adjust({}, unit, fee),
+          // The fee answers for the campaign input.
+          datum: { type: "inline", data: tagToData(args.campaign.utxo) },
           label: "fee",
         }),
       authorize(c.owner.payment, args.authorizer),
@@ -485,6 +518,10 @@ export async function postEpoch(
   const claimableAt = until + c.window;
   check(claimableAt < c.claimDeadline, "Claims would open after the claim deadline");
   const vestEnd = claimableAt + c.vestDuration;
+  // The funder may recover unwithdrawn vesting only once both the vesting and
+  // the claim deadline have passed, plus the grace: a reward claimed at any
+  // time up to the deadline can never be taken back at once.
+  const recoveryTime = Math.max(vestEnd, c.claimDeadline) + c.recoveryGrace;
 
   const unit = rewardUnit(c);
   const token = shardTokenName(c.id);
@@ -541,7 +578,7 @@ export async function postEpoch(
               rewardName: c.rewardName,
               vestStart: claimableAt,
               vestEnd,
-              recoveryTime: vestEnd + c.recoveryGrace,
+              recoveryTime,
             },
           }),
           label: shardLabels[i]!,
@@ -583,6 +620,14 @@ export async function claim(
   },
 ): Promise<BuiltTx> {
   check(args.claims.length > 0, "Nothing to claim");
+  // A claim shares its transaction with no other script: every input sits at
+  // a key address or at the engine. The builder never spends a payer's
+  // script-locked UTxOs, so a payer at a script address could not pay at all.
+  const { changeAddress } = await ctx.builder.readPayer(ctx.payer);
+  check(
+    paymentCredentialOf(changeAddress).kind === "key",
+    "A claim shares its transaction with no other script: pay for it from a wallet at a key address",
+  );
   const networkId = ctx.builder.network.networkId;
   const vesting = addressToBech32(
     { payment: { kind: "script", hash: ctx.engine.params.vestingHash }, stake: null },
@@ -649,6 +694,13 @@ export async function claim(
       indexOf(built, `continuation-${g}`) + 1,
     ),
   );
+  for (const input of built.inputs) {
+    const { payment } = addressFromBech32(input.address);
+    check(
+      payment.kind === "key" || payment.hash === ctx.engine.hash,
+      `Input ${input.txHash}#${input.outputIndex} sits at another script, which a claim cannot share its transaction with`,
+    );
+  }
   return built;
 }
 
@@ -656,20 +708,94 @@ export async function claim(
 // Veto, reclaim
 // ---------------------------------------------------------------------------
 
-/** The shard's value, less its shard token: what a refund returns to the funder. */
-function refundValue(ctx: BuildContext, shard: ShardUtxo): Value {
-  return adjust({ ...shard.utxo.value }, ctx.engine.hash + shardTokenName(shard.datum.campaign), -1n);
+/**
+ * Most shards one veto or reclaim transaction takes, with the engine script
+ * read from a reference output or carried in the transaction: a whole epoch.
+ * Measured against the protocol's limits (16,384 bytes, 16.5M memory, 10G
+ * steps), sixteen shards take 3.3 KB (13 KB with the script inline), 8.8M
+ * memory and 3.5G steps to veto, and less to reclaim. Memory grows a little
+ * faster than the shard count, so this leaves room for a script authorizer.
+ */
+export const REFUND_BATCH = { withReference: 16, inline: 16 };
+
+/**
+ * A payment back to the funder: everything `utxo` holds but `token`, at the
+ * owner's exact address, tagged with `utxo`'s reference so it answers for that
+ * input alone. No reference script, nothing but ada and the reward asset.
+ */
+function payBack(
+  ctx: BuildContext,
+  pp: Pick<Protocol, "coinsPerUtxoSize">,
+  utxo: Utxo,
+  owner: PlutusAddress,
+  token: string,
+  label: string,
+): OutputPart {
+  return payTo(pp, {
+    address: ownerAddress(ctx, owner),
+    value: adjust({ ...utxo.value }, ctx.engine.hash + token, -1n),
+    datum: { type: "inline", data: tagToData(utxo) },
+    label,
+  });
+}
+
+/** One shard or several, checked to belong to one campaign, each listed once. */
+function oneCampaign(shards: ShardUtxo | ShardUtxo[], action: string): ShardUtxo[] {
+  const list = Array.isArray(shards) ? shards : [shards];
+  check(list.length > 0, `No shard to ${action}`);
+  const campaign = list[0]!.datum.campaign;
+  const seen = new Set<string>();
+  for (const { utxo, datum } of list) {
+    check(datum.campaign === campaign, `Only shards of one campaign can be ${action}ed together`);
+    const key = `${utxo.txHash}#${utxo.outputIndex}`;
+    check(!seen.has(key), `Shard ${datum.shard} of epoch ${datum.epoch} is listed twice`);
+    seen.add(key);
+  }
+  return list;
 }
 
 /**
- * Build the transaction that vetoes a pending shard before its claims open,
- * burns its token and refunds all of it to the funder. The owner or the
- * guardian (read from Settings, so pass `settings`) authorizes.
+ * Spend each shard with `action` and its own refund output, and burn one shard
+ * token per shard: what a veto or a reclaim of several shards looks like.
+ */
+function refundParts(
+  ctx: BuildContext,
+  pp: Pick<Protocol, "coinsPerUtxoSize">,
+  shards: ShardUtxo[],
+  action: "Veto" | "Reclaim",
+): PartEntry[] {
+  const token = shardTokenName(shards[0]!.datum.campaign);
+  return [
+    shards.map((shard, i) => [
+      spend.plutus({
+        utxo: shard.utxo,
+        script: engineScriptInput(ctx),
+        redeemer: { data: (tx) => spendActionToData({ type: action, outIx: tx.output(`refund-${i}`) }) },
+        label: `shard-${i}`,
+      }),
+      payBack(ctx, pp, shard.utxo, shard.datum.owner, token, `refund-${i}`),
+    ]),
+    mint.plutus({
+      script: engineScriptInput(ctx),
+      policyId: ctx.engine.hash,
+      redeemer: { data: mintActionToData({ type: "BurnTokens" }) },
+      assets: { [token]: -BigInt(shards.length) },
+      label: "burn",
+    }),
+  ];
+}
+
+/**
+ * Build the transaction that vetoes pending shards of one campaign before
+ * their claims open: each shard's token burns and all it holds returns to the
+ * funder, in a refund output of its own (`refund-0`, `refund-1`, ...). The
+ * owner or the guardian (read from Settings, so pass `settings`) authorizes.
  */
 export async function veto(
   ctx: BuildContext,
   args: {
-    shard: ShardUtxo;
+    /** One shard, or several of one campaign. */
+    shards: ShardUtxo | ShardUtxo[];
     /** The chain's time (POSIX ms). */
     now: number;
     /** Who authorizes: the campaign owner (default) or the Settings guardian. */
@@ -680,36 +806,24 @@ export async function veto(
     ttlMs?: number;
   },
 ): Promise<BuiltTx> {
-  const d = args.shard.datum;
+  const shards = oneCampaign(args.shards, "veto");
   const by = args.by ?? "owner";
-  check(args.now < d.claimableAt, "The challenge window has closed: claims are open");
+  const opens = Math.min(...shards.map((s) => s.datum.claimableAt));
+  check(args.now < opens, "The challenge window has closed: claims are open");
   // Valid strictly before claims open: the script sees an upper bound <= claimable_at.
   const until = Math.min(
     slotStart(ctx.builder, args.now + (args.ttlMs ?? DEFAULT_TTL_MS)),
-    slotStart(ctx.builder, d.claimableAt),
+    slotStart(ctx.builder, opens),
   );
   check(until > args.now, "Too little of the challenge window is left to veto in");
   if (by === "guardian") check(args.settings !== undefined, "A guardian veto reads Settings");
-  const credential = by === "owner" ? d.owner.payment : args.settings!.params.guardian;
+  const credential = by === "owner" ? shards[0]!.datum.owner.payment : args.settings!.params.guardian;
   const pp = await protocolParams(ctx);
 
   return ctx.builder.build(
     [
-      spend.plutus({
-        utxo: args.shard.utxo,
-        script: engineScriptInput(ctx),
-        redeemer: { data: (tx) => spendActionToData({ type: "Veto", outIx: tx.output("refund") }) },
-        label: "shard",
-      }),
-      mint.plutus({
-        script: engineScriptInput(ctx),
-        policyId: ctx.engine.hash,
-        redeemer: { data: mintActionToData({ type: "BurnTokens" }) },
-        assets: { [shardTokenName(d.campaign)]: -1n },
-        label: "burn",
-      }),
+      refundParts(ctx, pp, shards, "Veto"),
       args.settings !== undefined && referenceInput({ utxo: args.settings.utxo, label: "settings" }),
-      payTo(pp, { address: ownerAddress(ctx, d.owner), value: refundValue(ctx, args.shard), label: "refund" }),
       authorize(credential, args.authorizer),
       validity({ until }),
     ],
@@ -718,39 +832,21 @@ export async function veto(
 }
 
 /**
- * Build the transaction that returns an expired shard's unclaimed funds to the
- * funder, after the claim deadline. Anyone may submit it.
+ * Build the transaction that returns expired shards' unclaimed funds to the
+ * funder, after the claim deadline: one shard or several of one campaign,
+ * each with a refund output of its own. Anyone may submit it.
  */
 export async function reclaim(
   ctx: BuildContext,
-  args: { shard: ShardUtxo; now: number },
+  args: { shards: ShardUtxo | ShardUtxo[]; now: number },
 ): Promise<BuiltTx> {
-  const d = args.shard.datum;
-  check(
-    args.now >= d.claimDeadline,
-    `The claim deadline is ${new Date(d.claimDeadline).toISOString()}; reclaim after it`,
-  );
+  const shards = oneCampaign(args.shards, "reclaim");
+  const deadline = Math.max(...shards.map((s) => s.datum.claimDeadline));
+  check(args.now >= deadline, `The claim deadline is ${new Date(deadline).toISOString()}; reclaim after it`);
   const pp = await protocolParams(ctx);
-  return ctx.builder.build(
-    [
-      spend.plutus({
-        utxo: args.shard.utxo,
-        script: engineScriptInput(ctx),
-        redeemer: { data: (tx) => spendActionToData({ type: "Reclaim", outIx: tx.output("refund") }) },
-        label: "shard",
-      }),
-      mint.plutus({
-        script: engineScriptInput(ctx),
-        policyId: ctx.engine.hash,
-        redeemer: { data: mintActionToData({ type: "BurnTokens" }) },
-        assets: { [shardTokenName(d.campaign)]: -1n },
-        label: "burn",
-      }),
-      payTo(pp, { address: ownerAddress(ctx, d.owner), value: refundValue(ctx, args.shard), label: "refund" }),
-      validity({ from: Math.max(args.now, d.claimDeadline) }),
-    ],
-    { payer: ctx.payer },
-  );
+  return ctx.builder.build([refundParts(ctx, pp, shards, "Reclaim"), validity({ from: Math.max(args.now, deadline) })], {
+    payer: ctx.payer,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -758,13 +854,14 @@ export async function reclaim(
 // ---------------------------------------------------------------------------
 
 /**
- * Build the transaction that closes a campaign: burns its NFT and sends the
- * unallocated budget (all the campaign UTxO holds) to `to`, the owner's
- * address by default. Shards already posted are unaffected.
+ * Build the transaction that closes a campaign: burns its NFT and pays the
+ * funder everything the campaign UTxO holds (the unallocated budget and its
+ * deposit), at the owner's address, tagged with the campaign's reference, in
+ * the output labelled `payout`. Shards already posted are unaffected.
  */
 export async function close(
   ctx: BuildContext,
-  args: { campaign: CampaignUtxo; to?: string; authorizer?: ScriptAuthorizer },
+  args: { campaign: CampaignUtxo; authorizer?: ScriptAuthorizer },
 ): Promise<BuiltTx> {
   const c = args.campaign.datum;
   const pp = await protocolParams(ctx);
@@ -773,7 +870,7 @@ export async function close(
       spend.plutus({
         utxo: args.campaign.utxo,
         script: engineScriptInput(ctx),
-        redeemer: { data: spendActionToData({ type: "Close" }) },
+        redeemer: { data: (tx) => spendActionToData({ type: "Close", outIx: tx.output("payout") }) },
         label: "campaign",
       }),
       mint.plutus({
@@ -783,11 +880,7 @@ export async function close(
         assets: { [nftName(c.id)]: -1n },
         label: "burn",
       }),
-      payTo(pp, {
-        address: args.to ?? ownerAddress(ctx, c.owner),
-        value: adjust({ ...args.campaign.utxo.value }, ctx.engine.hash + nftName(c.id), -1n),
-        label: "withdrawal",
-      }),
+      payBack(ctx, pp, args.campaign.utxo, c.owner, nftName(c.id), "payout"),
       authorize(c.owner.payment, args.authorizer),
     ],
     { payer: ctx.payer },

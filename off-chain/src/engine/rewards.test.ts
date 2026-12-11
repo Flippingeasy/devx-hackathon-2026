@@ -278,6 +278,10 @@ describe("claimed bitmap", () => {
     const bits = setClaimed(setClaimed(emptyBitmap(24), 1), 2);
     expect(bits).toBe("600000");
     expect(isClaimed(bits, 1) && isClaimed(bits, 2) && !isClaimed(bits, 0)).toBe(true);
-    expect(() => isClaimed(bits, 24)).toThrow(/outside/);
+    // Beyond the bitmap nothing is claimed; nothing can be set there either.
+    expect(isClaimed(bits, 24)).toBe(false);
+    expect(isClaimed(bits, 2048)).toBe(false);
+    expect(() => setClaimed(bits, 24)).toThrow(/outside/);
+    expect(() => isClaimed(bits, -1)).toThrow(/outside/);
   });
 });

@@ -2,7 +2,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
-import { type BuiltTx, TxBuilder } from "@meshsdk/core";
+import { type BuiltTx, toMeshUtxo, TxBuilder } from "@meshsdk/core";
+import { claimParts, vestingScriptAddress } from "@contracts-library/meshjs";
 
 import {
   parseAmount,
@@ -13,8 +14,10 @@ import {
   parseRecipient,
   parseReward,
   parseWhen,
+  termsFromOptions,
 } from "./cli-args.js";
 import { buildDemoToken } from "./demo-token.js";
+import { auditEpoch, snapshotsMatchTerms } from "./engine/audit.js";
 import type { ShardUtxo } from "./engine/builders.js";
 import {
   addressFromBech32,
@@ -23,6 +26,7 @@ import {
   type EngineParams,
   paymentCredentialOf,
   protocolSettingsToData,
+  sameCredential,
   toCbor,
 } from "./engine/data.js";
 import type { CampaignEngine } from "./engine/engine.js";
@@ -34,6 +38,7 @@ import {
   type Epoch,
   epochFromJson,
   epochToJson,
+  type SnapshotFile,
   snapshotsFromJson,
   verifyEpoch,
 } from "./engine/rewards.js";
@@ -45,6 +50,8 @@ import {
   snapshotFileToJson,
   splitRewardable,
 } from "./engine/snapshots.js";
+import { type Terms, termsFromJson, termsHash, termsToJson } from "./engine/terms.js";
+import { readVestingPosition, type VestingPosition } from "./engine/vesting.js";
 import {
   type ChainProvider,
   createEngineFromEnv,
@@ -66,7 +73,7 @@ import {
   waitForTx,
   waitUntil,
 } from "./node.js";
-import { formatCampaignSummary, summarizeCampaign } from "./report.js";
+import { describeTerms, formatCampaignSummary, summarizeCampaign } from "./report.js";
 import { chainTime, launchSettings } from "./settings.js";
 
 // Runnable entry point for `just dev` / `npm start` and every engine command.
@@ -90,18 +97,30 @@ Engine:
   deploy-ref [--address ADDR]              publish the engine script as a reference script
   campaign-create --budget N [--reward lovelace|POLICY.NAME] [--window DUR]
                 [--vest DUR] [--grace DUR] [--deadline WHEN] [--operator CRED] [--owner ADDR]
+                (--terms FILE | --asset POLICY.NAME [--name TEXT] [--exclude CRED]...
+                                           [--epoch DUR] [--snapshots DUR])
   top-up <campaign> <amount>
-  allocate <snapshots.json> [--budget N] [--out FILE]
+  allocate <snapshots.json> [--budget N] [--out FILE] [--terms FILE]
   epoch-post <campaign> <allocations.json> [--ttl DUR] [--max-leaves N]
   claim <epoch-file> [--for ADDR|CRED] [--batch N]
   veto <campaign> <epoch> [--shard I] [--as owner|guardian]
-  reclaim <campaign> [--epoch N]
-  close <campaign> [--to ADDR]
-  verify-epoch <epoch-file> [--veto] [--as owner|guardian]
+                                           every pending shard of the epoch, in one transaction
+  reclaim <campaign> [--epoch N]           every expired shard, up to 16 per transaction
+  close <campaign>                         everything the campaign holds goes back to its funder
+  verify-epoch <epoch-file> [--snapshots FILE [--terms FILE]] [--veto] [--as owner|guardian]
   report [campaign]
+  withdraw [--all]                         your vesting rewards: list them, withdraw what has
+                                           vested from the first (--all: from every one)
+
+  A campaign commits to its terms: which asset's holders qualify, who never does,
+  and that rewards are pro-rata to balance × time. campaign-create writes them to
+  terms/<hash>.json (publish it) and puts the hash on chain; --terms FILE takes an
+  existing terms file, else --asset and the options after it build one.
+  verify-epoch --snapshots recomputes the epoch from those snapshots under those
+  terms (default terms/<hash>.json) and compares every leaf.
 
 Snapshots and the demo token:
-  snapshot --asset POLICY.NAME [--out FILE] [--exclude CRED]... [--allow-empty]
+  snapshot (--asset POLICY.NAME [--exclude CRED]... | --terms FILE) [--out FILE] [--allow-empty]
                                            append the asset's holders now to a snapshots
                                            file (default snapshots.json), for allocate
   demo-token --name NAME --to ADDR=QTY [--to ADDR=QTY]...
@@ -112,6 +131,7 @@ Snapshots and the demo token:
   Take one when the epoch starts, on a schedule while it runs, and one when it
   ends; then start a new file (--out) for the next epoch. --exclude adds a
   credential (a pool script, say) that allocate skips; it is kept in the file.
+  --terms takes the asset and the exclusions from a campaign's terms.
 
   DUR is ms, or a number with ms|s|m|h|d (e.g. 90s, 1h, 30d).
   WHEN is POSIX ms, an ISO date, or +DUR from now.
@@ -121,8 +141,62 @@ Snapshots and the demo token:
 /** Where epoch files are written and read. */
 const EPOCHS_DIR = "epochs";
 
+/** Where campaign terms are written and looked up: terms/<hash>.json. */
+const TERMS_DIR = "terms";
+
 const iso = (ms: number) => new Date(ms).toISOString();
 const credentialText = (c: Credential) => `${c.kind}:${c.hash}`;
+
+// ---------------------------------------------------------------------------
+// Terms files
+// ---------------------------------------------------------------------------
+
+/**
+ * A terms file's text, refusing bytes that are not UTF-8: the hash is over the
+ * bytes, and text read back from other bytes would hash differently.
+ */
+function readTermsText(path: string): string {
+  const bytes = readFileSync(path);
+  const text = bytes.toString("utf8");
+  if (!Buffer.from(text, "utf8").equals(bytes)) throw new Error(`${path} is not UTF-8 text`);
+  return text;
+}
+
+/** Read the terms file at `path`: its exact text, its terms and its hash. */
+function readTermsFile(path: string): { text: string; terms: Terms; hash: string } {
+  const text = readTermsText(path);
+  return { text, terms: termsFromJson(text), hash: termsHash(text) };
+}
+
+/** Write the canonical text of `terms` to terms/<hash>.json. */
+function publishTerms(terms: Terms): { text: string; hash: string; path: string } {
+  const text = termsToJson(terms);
+  const hash = termsHash(text);
+  const path = join(TERMS_DIR, `${hash}.json`);
+  mkdirSync(TERMS_DIR, { recursive: true });
+  writeFileSync(path, text);
+  return { text, hash, path };
+}
+
+/** terms/<hash>.json, when it is here and hashes to `hash`. */
+function localTerms(hash: string): { text: string; terms: Terms; hash: string } | undefined {
+  const path = join(TERMS_DIR, `${hash}.json`);
+  if (!existsSync(path)) return undefined;
+  try {
+    const read = readTermsFile(path);
+    return read.hash === hash ? read : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Refuse a snapshots file whose asset or exclusions are not the terms'. */
+function requireSnapshotsMatch(file: SnapshotFile, terms: Terms, path: string): void {
+  const problems = snapshotsMatchTerms(file, terms);
+  if (problems.length > 0) {
+    throw new Error(`${path} does not fit the terms:\n  ${problems.join("\n  ")}`);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Wiring
@@ -221,10 +295,23 @@ async function printStatus(): Promise<void> {
   console.log(`Engine: ${engine.engine.address}`);
   console.log(`  policy id: ${engine.engine.hash}`);
   const ref = loadEngineDeployment().referenceScript;
-  console.log(`  reference script: ${ref ? `${ref.txHash}#${ref.outputIndex}` : "none (run deploy-ref)"}`);
+  const used = engine.context().referenceScript !== undefined;
+  console.log(
+    `  reference script: ${
+      ref === undefined
+        ? "none (run deploy-ref)"
+        : `${ref.txHash}#${ref.outputIndex}${used ? "" : " holds another engine; run deploy-ref"}`
+    }`,
+  );
   const campaigns = await engine.campaigns();
   console.log(`Open campaigns: ${campaigns.length}`);
-  for (const c of campaigns) console.log(`  ${c.datum.id}  budget ${c.datum.budget}  next epoch ${c.datum.nextEpoch}`);
+  for (const c of campaigns) {
+    console.log(`  ${c.datum.id}  budget ${c.datum.budget}  next epoch ${c.datum.nextEpoch}`);
+    const terms = localTerms(c.datum.terms);
+    console.log(
+      `    terms ${c.datum.terms}${terms ? `: ${describeTerms(terms.terms)}` : ` (no ${TERMS_DIR}/<hash>.json here)`}`,
+    );
+  }
 }
 
 function printParams(title: string, p: EngineParams, networkId: number): void {
@@ -346,7 +433,11 @@ async function deployRef(args: string[]): Promise<void> {
     values.address === undefined ? {} : { address: values.address },
   );
   const txHash = await submit(built, provider, address);
-  saveEngineDeployment({ referenceScript: outRef, settingsPolicy: settings.ref.policyId });
+  saveEngineDeployment({
+    referenceScript: outRef,
+    settingsPolicy: settings.ref.policyId,
+    engineHash: engine.engine.hash,
+  });
   console.log("Engine script published as a reference script.");
   console.log(`  output: ${txHash}#${outRef.outputIndex}`);
   console.log(`  saved to ${ENGINE_FILE}; later transactions use it.`);
@@ -364,18 +455,52 @@ async function campaignCreate(args: string[]): Promise<void> {
       deadline: { type: "string", default: "+90d" },
       operator: { type: "string" },
       owner: { type: "string" },
+      terms: { type: "string" },
+      asset: { type: "string" },
+      name: { type: "string" },
+      exclude: { type: "string", multiple: true },
+      epoch: { type: "string" },
+      snapshots: { type: "string" },
     },
   });
+
+  // The terms: a file, or built from --asset and the options after it. Either
+  // way the canonical text is written to terms/<hash>.json before the campaign
+  // is built, and the hash goes on chain.
+  const building = values.asset !== undefined;
+  if (building === (values.terms !== undefined)) {
+    throw new Error(
+      "Give the campaign's terms: --terms FILE, or --asset POLICY.NAME [--name TEXT] " +
+        "[--exclude CRED]... [--epoch DUR] [--snapshots DUR] (one of the two)",
+    );
+  }
+  if (!building && [values.name, values.exclude, values.epoch, values.snapshots].some((v) => v !== undefined)) {
+    throw new Error("--name, --exclude, --epoch and --snapshots go with --asset; --terms FILE holds them already");
+  }
+  const given = building ? undefined : readTermsFile(values.terms!);
+  const terms =
+    given?.terms ??
+    termsFromOptions({
+      asset: values.asset!,
+      ...(values.name !== undefined && { name: values.name }),
+      ...(values.exclude !== undefined && { exclude: values.exclude }),
+      ...(values.epoch !== undefined && { epoch: values.epoch }),
+      ...(values.snapshots !== undefined && { snapshots: values.snapshots }),
+    });
+  const budget = parseAmount(values.budget, "--budget");
+
   const { engine, provider, address } = await connect();
   if (await topupOnDevnet(provider, address, "10000")) {
     console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
   }
+  const published = publishTerms(terms);
   const now = await engine.now();
   const { built, campaignId } = await engine.createCampaign({
     owner: values.owner ?? address,
     operator: values.operator === undefined ? paymentCredentialOf(address) : parseCredential(values.operator),
     reward: parseReward(values.reward),
-    budget: parseAmount(values.budget, "--budget"),
+    terms: published.hash,
+    budget,
     window: parseDuration(values.window),
     vestDuration: parseDuration(values.vest),
     recoveryGrace: parseDuration(values.grace),
@@ -385,6 +510,12 @@ async function campaignCreate(args: string[]): Promise<void> {
   const txHash = await submit(built, provider, address);
   console.log(`Campaign created: ${campaignId}`);
   console.log(`  tx: ${txHash}`);
+  console.log(`  terms: ${published.hash}`);
+  console.log(`    ${describeTerms(terms)}`);
+  console.log(`    ${published.path} (publish it: with it, anyone can check each epoch's amounts)`);
+  if (given !== undefined && given.text !== published.text) {
+    console.log(`    ${values.terms} was rewritten in canonical form; the hash is of ${published.path}`);
+  }
 }
 
 async function topUpCommand(args: string[]): Promise<void> {
@@ -399,11 +530,18 @@ function allocateCommand(args: string[]): void {
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
-    options: { budget: { type: "string" }, out: { type: "string", default: "allocations.json" } },
+    options: {
+      budget: { type: "string" },
+      out: { type: "string", default: "allocations.json" },
+      terms: { type: "string" },
+    },
   });
   const [file] = positionals;
-  if (file === undefined) throw new Error("usage: allocate <snapshots.json> [--budget N] [--out FILE]");
+  if (file === undefined) throw new Error("usage: allocate <snapshots.json> [--budget N] [--out FILE] [--terms FILE]");
   const input = snapshotsFromJson(readFileSync(file, "utf-8"));
+  // Under a campaign's terms, the snapshots must be of its asset and exclude
+  // exactly whom it excludes.
+  if (values.terms !== undefined) requireSnapshotsMatch(input, readTermsFile(values.terms).terms, file);
   const budget = values.budget === undefined ? input.budget : parseAmount(values.budget, "--budget");
   if (budget === undefined) throw new Error("Give the epoch budget: --budget N, or `budget` in the file");
   const result = allocate({ budget, start: input.start, end: input.end, snapshots: input.snapshots, exclude: input.exclude });
@@ -430,6 +568,7 @@ async function epochPost(args: string[]): Promise<void> {
     campaign: id,
     epoch: campaign.datum.nextEpoch,
     allocations: read.allocations,
+    terms: campaign.datum.terms,
     ...(read.period && { period: read.period }),
     ...(read.balanceDays !== undefined && { balanceDays: read.balanceDays }),
     ...(values["max-leaves"] !== undefined && { maxLeaves: parseIndex(values["max-leaves"], "--max-leaves") }),
@@ -480,7 +619,25 @@ async function claimCommand(args: string[]): Promise<void> {
   console.log(paid === 0 ? "Nothing to claim right now." : `Done: ${paid} leaf(s) claimed.`);
 }
 
-/** Veto `shards` one by one (each veto spends one shard). */
+/** `items` in groups of at most `size`. */
+function chunks<T>(items: T[], size: number): T[][] {
+  const groups: T[][] = [];
+  for (let i = 0; i < items.length; i += size) groups.push(items.slice(i, i + size));
+  return groups;
+}
+
+/** What a list of shards reads as: "shards 0, 2 of epoch 3". */
+function shardList(shards: ShardUtxo[]): string {
+  const epochs = [...new Set(shards.map((s) => s.datum.epoch))];
+  return epochs
+    .map((e) => `shard(s) ${shards.filter((s) => s.datum.epoch === e).map((s) => s.datum.shard).join(", ")} of epoch ${e}`)
+    .join("; ");
+}
+
+/**
+ * Veto `shards` (all of one campaign) in as few transactions as fit; each
+ * returns everything its shards held to the funder.
+ */
 async function vetoShards(
   engine: CampaignEngine,
   provider: ChainProvider,
@@ -488,9 +645,10 @@ async function vetoShards(
   shards: ShardUtxo[],
   by: "owner" | "guardian",
 ): Promise<void> {
-  for (const shard of shards) {
-    const txHash = await submit(await engine.veto(shard, { by }), provider, address);
-    console.log(`Vetoed shard ${shard.datum.shard} of epoch ${shard.datum.epoch}; refunded ${shard.datum.remaining}.`);
+  for (const batch of chunks(shards, engine.refundBatchSize())) {
+    const txHash = await submit(await engine.veto(batch, { by }), provider, address);
+    const refunded = batch.reduce((acc, s) => acc + s.datum.remaining, 0n);
+    console.log(`Vetoed ${shardList(batch)}; refunded ${refunded}.`);
     console.log(`  tx: ${txHash}`);
   }
 }
@@ -535,48 +693,64 @@ async function reclaimCommand(args: string[]): Promise<void> {
     console.log("No shard is past its claim deadline.");
     return;
   }
-  for (const shard of expired) {
-    const txHash = await submit(await engine.reclaim(shard), provider, address);
-    console.log(`Reclaimed shard ${shard.datum.shard} of epoch ${shard.datum.epoch}: ${shard.datum.remaining} back to the funder.`);
+  // As few transactions as fit: each returns everything its shards held.
+  for (const batch of chunks(expired, engine.refundBatchSize())) {
+    const txHash = await submit(await engine.reclaim(batch), provider, address);
+    const returned = batch.reduce((acc, s) => acc + s.datum.remaining, 0n);
+    console.log(`Reclaimed ${shardList(batch)}: ${returned} back to the funder.`);
     console.log(`  tx: ${txHash}`);
   }
 }
 
+/** Close a campaign: everything it holds goes back to the funder's address. */
 async function closeCommand(args: string[]): Promise<void> {
-  const { values, positionals } = parseArgs({
-    args,
-    allowPositionals: true,
-    options: { to: { type: "string" } },
-  });
+  const { positionals } = parseArgs({ args, allowPositionals: true, options: {} });
   const [id] = positionals;
-  if (id === undefined) throw new Error("usage: close <campaign> [--to ADDR]");
+  if (id === undefined) throw new Error("usage: close <campaign>");
   const { engine, provider, address } = await connect();
   const campaign = await engine.requireCampaign(id);
-  const built = await engine.close(id, values.to === undefined ? {} : { to: values.to });
-  console.log(`Closed campaign ${id}; ${campaign.datum.budget} withdrawn.`);
-  console.log(`  tx: ${await submit(built, provider, address)}`);
+  const txHash = await submit(await engine.close(id), provider, address);
+  const owner = addressToBech32(campaign.datum.owner, engine.builder.network.networkId);
+  console.log(`Closed campaign ${id}; its unallocated ${campaign.datum.budget} went back to ${owner}.`);
+  console.log(`  tx: ${txHash}`);
 }
 
 /**
- * The watcher: recompute every root of a published epoch file, compare the
- * shards with those on chain, and (with --veto) veto any mismatch still inside
- * its window. Exits non-zero when anything is wrong, for use from a scheduler.
+ * The watcher. Recompute every root of a published epoch file and compare the
+ * shards with those on chain; with --snapshots, also recompute the allocation
+ * from those snapshots under the terms the campaign commits to, and compare
+ * every leaf. With --veto, veto every shard found wrong while it is still
+ * inside its window. Exits non-zero when anything is wrong, for a scheduler.
  */
 async function verifyEpochCommand(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
-    options: { veto: { type: "boolean" }, as: { type: "string" } },
+    options: {
+      snapshots: { type: "string" },
+      terms: { type: "string" },
+      veto: { type: "boolean" },
+      as: { type: "string" },
+    },
   });
   const [file] = positionals;
-  if (file === undefined) throw new Error("usage: verify-epoch <epoch-file> [--veto] [--as owner|guardian]");
+  if (file === undefined) {
+    throw new Error("usage: verify-epoch <epoch-file> [--snapshots FILE [--terms FILE]] [--veto] [--as owner|guardian]");
+  }
+  if (values.terms !== undefined && values.snapshots === undefined) {
+    throw new Error("--terms goes with --snapshots: the amounts are checked by recomputing them from snapshots");
+  }
+  const by = parseBy(values.as);
   const epoch = readEpochFile(file);
+  const snapshots = values.snapshots === undefined ? undefined : snapshotsFromJson(readFileSync(values.snapshots, "utf-8"));
+  const termsText = values.terms === undefined ? undefined : readTermsText(values.terms);
   const check = verifyEpoch(epoch);
   for (const problem of check.problems) console.log(`  file: ${problem}`);
 
   const { engine, provider, address } = await connect();
   const now = await engine.now();
   const onChain = await engine.shards(epoch.campaign, epoch.epoch);
+  const wrong = new Set<number>();
   const bad: ShardUtxo[] = [];
   for (const shard of onChain) {
     const d = shard.datum;
@@ -595,17 +769,58 @@ async function verifyEpochCommand(args: string[]): Promise<void> {
     } else {
       console.log(`Shard ${d.shard}: MISMATCH, it ${reasons.join(", ")} (${status}).`);
       bad.push(shard);
+      wrong.add(d.shard);
     }
   }
-  if (onChain.length === 0) console.log("No live shard of this epoch on chain (claimed out, vetoed or reclaimed).");
+  if (onChain.length === 0) console.log("No live shard of this epoch on chain (vetoed or reclaimed).");
 
-  if (bad.length > 0 && values.veto) {
-    const pending = bad.filter((s) => now < s.datum.claimableAt);
-    if (pending.length < bad.length) console.log(`${bad.length - pending.length} mismatching shard(s) are past their window.`);
-    await vetoShards(engine, provider, address, pending, parseBy(values.as));
+  // The amounts, against the terms the campaign commits to. Inputs that do not
+  // fit together (another terms file, snapshots of another asset) give no
+  // verdict on the epoch, so they fail the check but never veto.
+  let inputsFit = true;
+  let amountsFollow = true;
+  if (snapshots !== undefined) {
+    const campaign = await engine.campaign(epoch.campaign);
+    const committed = campaign?.datum.terms ?? epoch.terms;
+    if (committed === undefined) {
+      throw new Error("The campaign is closed and the epoch file records no terms: nothing to check the amounts against");
+    }
+    if (campaign === undefined) {
+      console.log(`The campaign is closed: checking against the terms the epoch file records, ${committed}.`);
+    }
+    const text = termsText ?? localTerms(committed)?.text;
+    if (text === undefined) {
+      throw new Error(`No terms to check against: pass --terms FILE (there is no ${TERMS_DIR}/${committed}.json here)`);
+    }
+    const audit = auditEpoch({ epoch, committed, termsText: text, snapshots });
+    if (audit.inputProblems.length > 0) {
+      inputsFit = false;
+      console.log("The inputs do not fit together, so the amounts were not checked:");
+      for (const problem of audit.inputProblems) console.log(`  ${problem}`);
+    } else if (!audit.ok) {
+      amountsFollow = false;
+      console.log("The amounts do not follow the terms:");
+      for (const problem of audit.problems) console.log(`  ${problem}`);
+      for (const s of audit.shards) wrong.add(s);
+    } else {
+      console.log(`Every amount follows the terms: ${audit.expected.length} beneficiaries, ${epoch.total} in all.`);
+    }
   }
-  if (!check.ok || bad.length > 0) process.exitCode = 1;
-  else console.log("Every root matches the published leaves.");
+
+  if (wrong.size > 0 && values.veto) {
+    const found = onChain.filter((s) => wrong.has(s.datum.shard));
+    const pending = found.filter((s) => now < s.datum.claimableAt);
+    if (pending.length < found.length) console.log(`${found.length - pending.length} wrong shard(s) are past their window.`);
+    await vetoShards(engine, provider, address, pending, by);
+  }
+  if (!check.ok || bad.length > 0 || !inputsFit || !amountsFollow) {
+    process.exitCode = 1;
+  } else if (snapshots === undefined) {
+    console.log("Every root matches the published leaves.");
+    console.log("Checked integrity only: pass --snapshots FILE (and the terms) to check the amounts as well.");
+  } else {
+    console.log("Every root matches the published leaves, and every amount follows the terms.");
+  }
 }
 
 /** Per campaign: budget, allocated, claimed, remaining, and spend per balance-day. */
@@ -622,7 +837,9 @@ async function report(args: string[]): Promise<void> {
   for (const id of ids) {
     const campaign = open.find((c) => c.datum.id === id) ?? (await engine.campaign(id));
     const summary = summarizeCampaign(id, campaign, await engine.shards(id), localEpochs(id));
-    for (const line of formatCampaignSummary(summary)) console.log(line);
+    // The terms themselves, when terms/<hash>.json is here and hashes right.
+    const terms = summary.terms === undefined ? undefined : localTerms(summary.terms)?.terms;
+    for (const line of formatCampaignSummary(summary, terms)) console.log(line);
   }
 }
 
@@ -635,18 +852,32 @@ async function snapshotCommand(args: string[]): Promise<void> {
     args,
     options: {
       asset: { type: "string" },
+      terms: { type: "string" },
       out: { type: "string", default: "snapshots.json" },
       exclude: { type: "string", multiple: true },
       "allow-empty": { type: "boolean" },
     },
   });
-  if (values.asset === undefined) {
-    throw new Error("usage: snapshot --asset POLICY.NAME [--out FILE] [--exclude CRED]... [--allow-empty]");
+  const usage =
+    "usage: snapshot (--asset POLICY.NAME [--exclude CRED]... | --terms FILE) [--out FILE] [--allow-empty]";
+  if ((values.asset === undefined) === (values.terms === undefined)) throw new Error(usage);
+  if (values.terms !== undefined && values.exclude !== undefined) {
+    throw new Error("--terms gives the exclusions; leave out --exclude");
   }
-  const asset = parseAsset(values.asset);
-  const exclude = (values.exclude ?? []).map(parseCredential);
+  // With --terms, the asset and the exclusions are the campaign's.
+  const terms = values.terms === undefined ? undefined : readTermsFile(values.terms).terms;
+  const asset = parseAsset(terms?.asset ?? values.asset!);
+  const exclude = terms?.exclude ?? (values.exclude ?? []).map(parseCredential);
   // Read the file first: a malformed one fails before anything is fetched.
   const existing = existsSync(values.out) ? snapshotsFromJson(readFileSync(values.out, "utf-8")) : null;
+  if (existing !== null && terms !== undefined) {
+    // Under terms, the file may exclude no one the terms do not (its asset is
+    // checked when the snapshot is appended).
+    const outside = existing.exclude.filter((c) => !terms.exclude.some((t) => sameCredential(t, c)));
+    if (outside.length > 0) {
+      throw new Error(`${values.out} excludes ${outside.map(credentialText).join(", ")}, which the terms do not`);
+    }
+  }
 
   const env = requireEnv({ wallet: false, blueprint: false });
   const provider = createProvider(env.provider);
@@ -720,6 +951,82 @@ async function demoTokenCommand(args: string[]): Promise<void> {
   for (const r of recipients) console.log(`  ${r.quantity} to ${r.address}`);
 }
 
+/** One vesting position as `withdraw` lists it. */
+function printPosition(p: VestingPosition): void {
+  const state = p.fullyVested ? "fully vested" : `vesting until ${iso(p.datum.endTime)}`;
+  console.log(`${p.utxo.txHash}#${p.utxo.outputIndex}: ${state} (since ${iso(p.datum.startTime)})`);
+  for (const a of p.assets) {
+    const unit = a.policyId === "" ? "lovelace" : `${a.policyId}.${a.assetName}`;
+    console.log(
+      `  ${unit}: vested ${a.vested} of ${a.total}, withdrawable now ${a.withdrawable}, still locked ${a.locked}`,
+    );
+  }
+}
+
+/**
+ * Your vesting rewards: every vesting UTxO whose beneficiary is this wallet's
+ * key, with what has vested, what can be withdrawn now and what stays locked.
+ * Withdraws what has vested from the first (the one whose schedule ends
+ * first), or from every one with --all, one transaction each, with the
+ * contracts library's own claim.
+ */
+async function withdrawCommand(args: string[]): Promise<void> {
+  const { values } = parseArgs({ args, options: { all: { type: "boolean" } } });
+  const env = requireEnv({ blueprint: false });
+  const { wallet, provider } = await createWalletFromEnv(env);
+  const address = await wallet.getChangeAddress();
+  const me = paymentCredentialOf(address);
+  const builder = new TxBuilder({ network: await resolveNetwork(env, provider), provider });
+  const vesting = vestingScriptAddress(env.networkId);
+  const now = await chainTime(provider);
+  const { params } = await builder.chain();
+
+  // Every UTxO at the vesting address that reads as a position of this key;
+  // others' positions, and outputs that are not positions at all, are passed over.
+  const positions = (await provider.fetchAddressUTxOs(vesting))
+    .flatMap((u) => {
+      try {
+        return [readVestingPosition(u, now, params)];
+      } catch {
+        return [];
+      }
+    })
+    .filter((p) => sameCredential(p.datum.beneficiary, me))
+    .sort(
+      (a, b) =>
+        a.datum.endTime - b.datum.endTime ||
+        `${a.utxo.txHash}#${a.utxo.outputIndex}`.localeCompare(`${b.utxo.txHash}#${b.utxo.outputIndex}`),
+    );
+  if (positions.length === 0) {
+    console.log(`No vesting rewards for ${credentialText(me)}.`);
+    return;
+  }
+  for (const position of positions) printPosition(position);
+
+  const ready = positions.filter((p) => p.assets.some((a) => a.withdrawable > 0n));
+  if (ready.length === 0) {
+    console.log("Nothing to withdraw yet.");
+    return;
+  }
+  for (const position of values.all ? ready : ready.slice(0, 1)) {
+    // The continuing output keeps its real min-ada, which its datum takes above
+    // the library's default. Measured at `now`; later, less stays locked, so
+    // it is still enough.
+    const parts = claimParts({
+      vestingUtxo: toMeshUtxo(position.utxo),
+      datum: position.datum,
+      validFrom: await chainTime(provider),
+      ...(position.minLovelace > 0n && { minUtxoLovelace: position.minLovelace }),
+    });
+    const txHash = await submit(await builder.build(parts, { payer: wallet }), provider, address);
+    console.log(`Withdrew what has vested from ${position.utxo.txHash}#${position.utxo.outputIndex}.`);
+    console.log(`  tx: ${txHash}`);
+  }
+  if (!values.all && ready.length > 1) {
+    console.log(`${ready.length - 1} more position(s) have something to withdraw; --all takes every one.`);
+  }
+}
+
 async function main(): Promise<void> {
   const [command, ...args] = process.argv.slice(2);
   switch (command) {
@@ -760,6 +1067,8 @@ async function main(): Promise<void> {
       return snapshotCommand(args);
     case "demo-token":
       return demoTokenCommand(args);
+    case "withdraw":
+      return withdrawCommand(args);
     case "help":
     case "--help":
       console.log(USAGE);

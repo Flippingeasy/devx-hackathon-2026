@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { CampaignUtxo, ShardUtxo } from "./engine/builders.js";
 import type { CampaignDatum, ShardDatum } from "./engine/data.js";
 import { buildEpoch } from "./engine/rewards.js";
+import type { Terms } from "./engine/terms.js";
 import { formatCampaignSummary, summarizeCampaign } from "./report.js";
 
 // Offline: `report` sums tracked amounts. With an ada reward every engine
@@ -24,6 +25,7 @@ const campaignDatum: CampaignDatum = {
   operator: OWNER.payment,
   rewardPolicy: "",
   rewardName: "",
+  terms: "7e".repeat(32),
   budget: 80n * ADA,
   window: 60_000,
   vestDuration: 60_000,
@@ -87,6 +89,27 @@ describe("report", () => {
       "  epoch 0: allocated 20000000, claimed 5000000, remaining 4000000 (1 shard(s) vetoed or reclaimed), 300.000 balance-days",
     );
     expect(lines).toContain("  per balance-day: 66666.666");
+  });
+
+  it("shows the terms the campaign commits to, and the terms themselves when given", () => {
+    const summary = summarizeCampaign(ID, campaign, live, [epoch]);
+    expect(summary.terms).toBe("7e".repeat(32));
+    expect(formatCampaignSummary(summary)).toContain(`  terms:           ${"7e".repeat(32)}`);
+    const terms: Terms = {
+      version: 1,
+      name: "DEMO-LP holders",
+      asset: `${"ab".repeat(28)}.44454d4f2d4c50`,
+      exclude: [{ kind: "script", hash: "c3".repeat(28) }],
+      weight: "balance-time",
+      epoch: "1d",
+      snapshots: "1h",
+    };
+    expect(formatCampaignSummary(summary, terms)).toContain(
+      `                   "DEMO-LP holders": pro-rata to balance × time of ${terms.asset}, ` +
+        "1 credential(s) excluded (epochs of 1d, snapshots every 1h)",
+    );
+    // A closed campaign's terms come from its epoch files.
+    expect(summarizeCampaign(ID, undefined, [], [{ ...epoch, terms: "8e".repeat(32) }]).terms).toBe("8e".repeat(32));
   });
 
   it("reports a closed campaign from its shards and epoch files", () => {

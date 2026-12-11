@@ -11,6 +11,8 @@ import {
   parseRecipient,
   parseReward,
   parseWhen,
+  readableAssetName,
+  termsFromOptions,
 } from "./cli-args.js";
 import { VESTING_HASH } from "./engine/script.js";
 
@@ -58,6 +60,32 @@ describe("CLI arguments", () => {
     expect(() => parseRecipient(`${address}=0`)).toThrow(/positive/);
     expect(() => parseRecipient(`${address}=1.5`)).toThrow(/ADDR=QTY/);
     expect(() => parseRecipient("alice=5")).toThrow(/bech32/);
+  });
+
+  it("builds campaign terms from options", () => {
+    const asset = `${"ab".repeat(28)}.44454D4F2D4C50`;
+    expect(termsFromOptions({ asset })).toEqual({
+      version: 1,
+      name: "Holders of DEMO-LP",
+      asset: asset.toLowerCase(),
+      exclude: [],
+      weight: "balance-time",
+    });
+    const pool = `script:${"c3".repeat(28)}`;
+    expect(
+      termsFromOptions({ asset, name: "LP providers", exclude: [pool], epoch: "1d", snapshots: "1h" }),
+    ).toMatchObject({ name: "LP providers", exclude: [{ kind: "script", hash: "c3".repeat(28) }], epoch: "1d", snapshots: "1h" });
+    expect(() => termsFromOptions({ asset: "lovelace" })).toThrow(/native asset/);
+    expect(() => termsFromOptions({ asset, epoch: "a day" })).toThrow(/duration/);
+    // A binary asset name reads as hex.
+    expect(termsFromOptions({ asset: `${"ab".repeat(28)}.00ff` }).name).toBe(`Holders of ${"ab".repeat(28)}.00ff`);
+  });
+
+  it("reads asset names as text only when they are text", () => {
+    expect(readableAssetName("44454d4f2d4c50")).toBe("DEMO-LP");
+    expect(readableAssetName("c3a9")).toBe("é");
+    expect(readableAssetName("00ff")).toBeUndefined();
+    expect(readableAssetName("")).toBeUndefined();
   });
 
   it("reads numbers", () => {

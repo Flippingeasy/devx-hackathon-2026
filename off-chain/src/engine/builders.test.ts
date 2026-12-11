@@ -1,5 +1,6 @@
 import {
   type BuiltTx,
+  core,
   DEFAULT_PROTOCOL_PARAMETERS,
   DEFAULT_V1_COST_MODEL_LIST,
   DEFAULT_V2_COST_MODEL_LIST,
@@ -12,6 +13,7 @@ import { beforeAll, describe, expect, it } from "vitest";
 
 import { isClaimed } from "./bits.js";
 import {
+  asShard,
   type BuildContext,
   claim,
   close,
@@ -32,11 +34,14 @@ import {
   addressToBech32,
   type Credential,
   type EngineParams,
+  fromCbor,
+  outRefFromData,
   protocolSettingsToData,
   toCbor,
 } from "./data.js";
 import { buildEpoch, claimItem, type Epoch, shardSpecs } from "./rewards.js";
 import { campaignId, engineScript, hasBundledBlueprint, nftName, shardTokenName } from "./script.js";
+import { termsHash, termsToJson } from "./terms.js";
 
 // Every engine transaction, built offline against the real validator. The
 // builder has protocol parameters and cost models but no provider, and its
@@ -48,6 +53,11 @@ import { campaignId, engineScript, hasBundledBlueprint, nftName, shardTokenName 
 const NOW = 1_800_000_000_000; // a POSIX time on preprod's slot clock
 const MINUTE = 60_000;
 const DAY = 86_400_000;
+
+/** The hash every campaign here commits to: terms rewarding holders of a made-up LP token. */
+const TERMS = termsHash(
+  termsToJson({ version: 1, name: "LP holders", asset: `${"cd".repeat(28)}.4c50`, exclude: [], weight: "balance-time" }),
+);
 
 const key = (byte: string): Credential => ({ kind: "key", hash: byte.repeat(28) });
 const enterprise = (c: Credential) => addressToBech32({ payment: c, stake: null }, 0);
@@ -133,6 +143,11 @@ const outputLabelled = (built: BuiltTx, label: string) => {
   return out;
 };
 
+/** The output reference an output is tagged with (its inline datum), or undefined. */
+const tagOf = (out: { datum?: Utxo["datum"] }) =>
+  out.datum?.type === "inline" ? outRefFromData(fromCbor(out.datum.data.content)) : undefined;
+const refOf = (u: Utxo) => ({ txHash: u.txHash, outputIndex: u.outputIndex });
+
 const REJECTED = { code: "EVALUATION_FAILED" };
 
 (bundled ? describe : describe.skip)("engine transactions against the validator", () => {
@@ -145,6 +160,7 @@ const REJECTED = { code: "EVALUATION_FAILED" };
       owner: ownerAddress,
       operator: OPERATOR,
       reward,
+      terms: TERMS,
       budget,
       window,
       vestDuration: DAY,
@@ -177,11 +193,13 @@ const REJECTED = { code: "EVALUATION_FAILED" };
     const seed = (ctx.payer as { utxos: readonly Utxo[] }).utxos[0]!;
     expect(built.inputs.map((i) => i.txHash)).toContain(seed.txHash);
     expect(id).toBe(campaignId(seed));
-    expect(campaign.datum).toMatchObject({ budget: 1_000_000n, nextEpoch: 0, window: 10 * MINUTE });
+    expect(campaign.datum).toMatchObject({ budget: 1_000_000n, nextEpoch: 0, window: 10 * MINUTE, terms: TERMS });
     expect(campaign.utxo.value[REWARD_UNIT]).toBe(1_000_000n);
     expect(campaign.utxo.value[engine.hash + nftName(id)]).toBe(1n);
     expect(outputLabelled(built, "fee").value[REWARD_UNIT]).toBe(10_000n);
     expect(outputLabelled(built, "fee").address).toBe(enterprise(FEES));
+    // The fee answers for the seed.
+    expect(tagOf(outputLabelled(built, "fee"))).toEqual(refOf(seed));
     expect(built.redeemers.map((r) => r.tag)).toEqual(["MINT"]);
   });
 
@@ -193,6 +211,7 @@ const REJECTED = { code: "EVALUATION_FAILED" };
         owner: ownerAddress,
         operator: OPERATOR,
         reward: REWARD,
+        terms: TERMS,
         budget: 1n,
         window: MINUTE,
         vestDuration: DAY,
@@ -202,17 +221,67 @@ const REJECTED = { code: "EVALUATION_FAILED" };
       }),
     ).rejects.toThrow(/paused/);
     await expect(newCampaign(REWARD, 1n, MINUTE - 1)).rejects.toThrow(/window/);
+    // A campaign commits to a 32-byte terms hash, nothing shorter.
+    await expect(
+      createCampaign(ctx, {
+        settings,
+        owner: ownerAddress,
+        operator: OPERATOR,
+        reward: REWARD,
+        terms: "7e7e7e",
+        budget: 1n,
+        window: MINUTE,
+        vestDuration: DAY,
+        recoveryGrace: DAY,
+        claimDeadline: NOW + DAY,
+        now: NOW,
+      }),
+    ).rejects.toThrow(/terms hash/);
+  });
+
+  it("refuses at creation what the validator refuses: no window, a malformed operator, a pointer owner", async () => {
+    const lenient = settingsUtxo({ ...PARAMS, minWindow: -DAY });
+    const args = {
+      settings: lenient,
+      owner: ownerAddress,
+      operator: OPERATOR,
+      reward: REWARD,
+      terms: TERMS,
+      budget: 1_000n,
+      window: MINUTE,
+      vestDuration: DAY,
+      recoveryGrace: DAY,
+      claimDeadline: NOW + DAY,
+      now: NOW,
+    };
+    // Settings would allow a window of zero; the engine does not.
+    await expect(createCampaign(ctx, { ...args, window: 0 })).rejects.toThrow(/positive/);
+    await expect(createCampaign(ctx, { ...args, operator: { kind: "key", hash: "0b0b" } })).rejects.toThrow(
+      /operator/,
+    );
+    const pointer = core.PointerAddress.fromCredentials(
+      0,
+      { type: core.CredentialType.KeyHash, hash: core.Hash28ByteBase16(OWNER.hash) },
+      { slot: 1n as never, txIndex: core.TxIndex(2), certIndex: core.CertIndex(3) },
+    )
+      .toAddress()
+      .toBech32();
+    await expect(createCampaign(ctx, { ...args, owner: pointer })).rejects.toThrow(/pointer/);
+    // The shortest window those Settings allow is fine.
+    await expect(createCampaign(ctx, { ...args, window: 1 })).resolves.toBeDefined();
   });
 
   it("tops up, posts an epoch, claims a batch, vetoes, reclaims and closes", async () => {
     const { campaignId: id, campaign } = await newCampaign();
 
-    // Top up: the budget grows by the amount; the fee is paid on it.
+    // Top up: the budget grows by the amount; the fee is paid on it, and
+    // answers for the campaign input.
     const topped = await topUp(ctx, { settings, campaign, amount: 500_000n });
     const afterTopUp = readCampaign(outputLabelled(topped, "campaign"), engine);
     expect(afterTopUp.datum.budget).toBe(1_500_000n);
     expect(afterTopUp.utxo.value[REWARD_UNIT]).toBe(1_500_000n);
     expect(outputLabelled(topped, "fee").value[REWARD_UNIT]).toBe(5_000n);
+    expect(tagOf(outputLabelled(topped, "fee"))).toEqual(refOf(campaign.utxo));
 
     // Post epoch 0: two shards; claims open one window after the upper bound.
     const epoch = epochOf(id, 0);
@@ -239,7 +308,9 @@ const REJECTED = { code: "EVALUATION_FAILED" };
       claimableAt: posted.claimableAt,
       vestStart: posted.claimableAt,
       vestEnd: posted.claimableAt + DAY,
-      recoveryTime: posted.claimableAt + 2 * DAY,
+      // Vesting ends a day in, long before the deadline: recovery waits for
+      // the deadline, plus the grace.
+      recoveryTime: NOW + 30 * DAY + DAY,
     });
     expect(shard1!.utxo.value[REWARD_UNIT]).toBe(9_000n);
     expect(shard1!.utxo.value[engine.hash + shardTokenName(id)]).toBe(1n);
@@ -281,25 +352,122 @@ const REJECTED = { code: "EVALUATION_FAILED" };
       claim(ctx, { claims: [{ shard: cont, items: [inflated] }], now: posted.claimableAt }),
     ).rejects.toThrow(/does not verify/);
 
-    // The guardian vetoes shard 1 inside the window: token burnt, funds back to the owner.
-    const vetoed = await veto(ctx, { shard: shard1!, now: NOW + MINUTE, by: "guardian", settings });
+    // The guardian vetoes shard 1 inside the window: its token burns, and
+    // everything it held goes back to the owner, tagged with the shard.
+    const vetoed = await veto(ctx, { shards: shard1!, now: NOW + MINUTE, by: "guardian", settings });
     expect(vetoed.signers.keyHashes).toContain(GUARDIAN.hash);
-    expect(outputLabelled(vetoed, "refund").address).toBe(ownerAddress);
-    expect(outputLabelled(vetoed, "refund").value[REWARD_UNIT]).toBe(9_000n);
+    const refund = outputLabelled(vetoed, "refund-0");
+    expect(refund.address).toBe(ownerAddress);
+    expect(tagOf(refund)).toEqual(refOf(shard1!.utxo));
+    expect(refund.value[REWARD_UNIT]).toBe(9_000n);
+    expect(refund.value.lovelace).toBe(shard1!.utxo.value.lovelace);
+    expect(refund.script).toBeUndefined();
     expect(vetoed.validity!.until!).toBeLessThanOrEqual(shard1!.datum.claimableAt);
     // ...but not once claims are open.
-    await expect(veto(ctx, { shard: shard1!, now: shard1!.datum.claimableAt })).rejects.toThrow(/window has closed/);
+    await expect(veto(ctx, { shards: shard1!, now: shard1!.datum.claimableAt })).rejects.toThrow(/window has closed/);
 
     // Reclaim: only after the deadline, then everything left goes to the owner.
-    await expect(reclaim(ctx, { shard: cont, now: NOW + 29 * DAY })).rejects.toThrow(/deadline/);
-    const reclaimed = await reclaim(ctx, { shard: cont, now: NOW + 30 * DAY });
-    expect(outputLabelled(reclaimed, "refund").value[REWARD_UNIT]).toBe(2_000n);
+    await expect(reclaim(ctx, { shards: cont, now: NOW + 29 * DAY })).rejects.toThrow(/deadline/);
+    const reclaimed = await reclaim(ctx, { shards: cont, now: NOW + 30 * DAY });
+    expect(outputLabelled(reclaimed, "refund-0").value[REWARD_UNIT]).toBe(2_000n);
+    expect(tagOf(outputLabelled(reclaimed, "refund-0"))).toEqual(refOf(cont.utxo));
     expect(reclaimed.validity!.from!).toBeGreaterThanOrEqual(NOW + 30 * DAY);
 
-    // Close: NFT burnt, the unallocated budget withdrawn.
+    // Close: the NFT burns, and the owner gets everything the campaign held,
+    // tagged with the campaign.
     const closed = await close(ctx, { campaign: afterPost });
-    expect(outputLabelled(closed, "withdrawal").value[REWARD_UNIT]).toBe(1_500_000n - epoch.total);
+    const payout = outputLabelled(closed, "payout");
+    expect(payout.address).toBe(ownerAddress);
+    expect(tagOf(payout)).toEqual(refOf(afterPost.utxo));
+    expect(payout.value[REWARD_UNIT]).toBe(1_500_000n - epoch.total);
+    expect(payout.value.lovelace).toBe(afterPost.utxo.value.lovelace);
+    expect(payout.value[engine.hash + nftName(id)]).toBeUndefined();
     expect(closed.signers.keyHashes).toContain(OWNER.hash);
+  });
+
+  it("vetoes or reclaims several shards of a campaign in one transaction, each refunded in full", async () => {
+    const { campaignId: id, campaign } = await newCampaign();
+    const epoch = epochOf(id, 0);
+    const posted = await postEpoch(ctx, { settings, campaign, shards: shardSpecs(epoch), now: NOW });
+    const both = shardsOf(posted.built, 2);
+
+    // The guardian vetoes the whole epoch at once: two refunds, two tokens burned.
+    const vetoed = await veto(ctx, { shards: both, now: NOW + MINUTE, by: "guardian", settings });
+    expect(vetoed.redeemers.filter((r) => r.tag === "SPEND")).toHaveLength(2);
+    both.forEach((shard, i) => {
+      const refund = outputLabelled(vetoed, `refund-${i}`);
+      expect(tagOf(refund)).toEqual(refOf(shard.utxo));
+      expect(refund.value[REWARD_UNIT]).toBe(shard.datum.remaining);
+      expect(refund.value.lovelace).toBe(shard.utxo.value.lovelace);
+    });
+
+    // After the deadline anyone reclaims both together.
+    const reclaimed = await reclaim(ctx, { shards: both, now: NOW + 30 * DAY });
+    expect(reclaimed.outputs.filter((o) => o.label?.startsWith("refund-")).map(tagOf)).toEqual(
+      both.map((s) => refOf(s.utxo)),
+    );
+
+    // Shards of two campaigns never share a refund transaction. (The other
+    // campaign needs its own seed, so its own id.)
+    const other = await createCampaign(ctx, {
+      settings,
+      owner: ownerAddress,
+      operator: OPERATOR,
+      reward: REWARD,
+      terms: TERMS,
+      budget: 1_000_000n,
+      window: 10 * MINUTE,
+      vestDuration: DAY,
+      recoveryGrace: DAY,
+      claimDeadline: NOW + 30 * DAY,
+      now: NOW,
+      seed: utxo(ownerAddress, { lovelace: 5_000_000n }),
+    });
+    expect(other.campaignId).not.toBe(id);
+    const otherCampaign = readCampaign(outputLabelled(other.built, "campaign"), engine);
+    const [stranger] = shardsOf(
+      (await postEpoch(ctx, { settings, campaign: otherCampaign, shards: shardSpecs(epochOf(other.campaignId, 0)), now: NOW }))
+        .built,
+      1,
+    );
+    await expect(reclaim(ctx, { shards: [both[0]!, stranger!], now: NOW + 30 * DAY })).rejects.toThrow(
+      /one campaign/,
+    );
+    await expect(reclaim(ctx, { shards: [both[0]!, both[0]!], now: NOW + 30 * DAY })).rejects.toThrow(/twice/);
+  });
+
+  it("writes the recovery time the validator demands, whichever ends last", async () => {
+    // Vesting that ends after the claim deadline: recovery waits for it.
+    const created = await createCampaign(ctx, {
+      settings,
+      owner: ownerAddress,
+      operator: OPERATOR,
+      reward: REWARD,
+      terms: TERMS,
+      budget: 1_000_000n,
+      window: 10 * MINUTE,
+      vestDuration: 60 * DAY,
+      recoveryGrace: DAY,
+      claimDeadline: NOW + 30 * DAY,
+      now: NOW,
+    });
+    const campaign = readCampaign(outputLabelled(created.built, "campaign"), engine);
+    const posted = await postEpoch(ctx, { settings, campaign, shards: shardSpecs(epochOf(campaign.datum.id, 0)), now: NOW });
+    const [shard] = shardsOf(posted.built, 1);
+    expect(shard!.datum.vestEnd).toBe(posted.claimableAt + 60 * DAY);
+    expect(shard!.datum.recoveryTime).toBe(shard!.datum.vestEnd + DAY);
+  });
+
+  it("refuses a claim paid for from a script address", async () => {
+    const { campaignId: id, campaign } = await newCampaign();
+    const epoch = epochOf(id, 0);
+    const posted = await postEpoch(ctx, { settings, campaign, shards: shardSpecs(epoch), now: NOW });
+    const [shard] = shardsOf(posted.built, 1);
+    const wallet = enterprise({ kind: "script", hash: "5a".repeat(28) });
+    const scriptPayer = { ...ctx, payer: { changeAddress: wallet, utxos: [utxo(wallet, { lovelace: 100_000_000n })] } };
+    await expect(
+      claim(scriptPayer, { claims: [{ shard: shard!, items: [claimItem(epoch.shards[0]!.leaves[0]!)] }], now: posted.claimableAt }),
+    ).rejects.toThrow(/key address/);
   });
 
   it("lets the validator refuse what the builders refuse", async () => {
@@ -316,11 +484,11 @@ const REJECTED = { code: "EVALUATION_FAILED" };
 
     // A veto after claims open (forged the other way).
     const late = { utxo: shard0!.utxo, datum: { ...shard0!.datum, claimableAt: shard0!.datum.claimableAt + DAY } };
-    await expect(veto(ctx, { shard: late, now: shard0!.datum.claimableAt + MINUTE })).rejects.toMatchObject(REJECTED);
+    await expect(veto(ctx, { shards: late, now: shard0!.datum.claimableAt + MINUTE })).rejects.toMatchObject(REJECTED);
 
     // A reclaim before the deadline.
     const soon = { utxo: shard0!.utxo, datum: { ...shard0!.datum, claimDeadline: NOW } };
-    await expect(reclaim(ctx, { shard: soon, now: NOW })).rejects.toMatchObject(REJECTED);
+    await expect(reclaim(ctx, { shards: soon, now: NOW })).rejects.toMatchObject(REJECTED);
 
     // Posting while Settings is paused (the builder told otherwise).
     const paused = { utxo: settingsUtxo({ ...PARAMS, paused: true }).utxo, params: PARAMS };
@@ -344,6 +512,15 @@ const REJECTED = { code: "EVALUATION_FAILED" };
     expect(built.redeemers.filter((r) => r.tag === "SPEND")).toHaveLength(2);
     expect(readShard(outputLabelled(built, "continuation-0"), engine).datum.remaining).toBe(0n);
     expect(readShard(outputLabelled(built, "continuation-1"), engine).datum.remaining).toBe(4_000n);
+  });
+
+  it("takes a shard read or as a plain UTxO", async () => {
+    const { campaignId: id, campaign } = await newCampaign();
+    const posted = await postEpoch(ctx, { settings, campaign, shards: shardSpecs(epochOf(id, 0)), now: NOW });
+    const [shard] = shardsOf(posted.built, 1);
+    expect(asShard(shard!, engine)).toBe(shard);
+    expect(asShard(shard!.utxo, engine)).toEqual(shard);
+    expect(() => asShard(campaign.utxo, engine)).toThrow(/Not a shard/);
   });
 
   it("charges the rounded-up fee on a small top-up", async () => {
@@ -408,6 +585,7 @@ const REJECTED = { code: "EVALUATION_FAILED" };
       owner: ownerAddress,
       operator: OPERATOR,
       reward: REWARD,
+      terms: TERMS,
       budget: 1_000_000n,
       window: MINUTE,
       vestDuration: DAY,

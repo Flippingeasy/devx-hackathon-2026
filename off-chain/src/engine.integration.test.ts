@@ -13,22 +13,26 @@ import {
   claimVestingDatumToData,
   type Credential,
   fromCbor,
+  outRefFromData,
   paymentCredentialOf,
   toCbor,
 } from "./engine/data.js";
 import { CampaignEngine } from "./engine/engine.js";
-import { buildEpoch, claimItem } from "./engine/rewards.js";
+import { buildEpoch } from "./engine/rewards.js";
 import { hasBundledBlueprint } from "./engine/script.js";
+import { termsHash, termsToJson } from "./engine/terms.js";
+import { readVestingPosition } from "./engine/vesting.js";
 import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
 import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
 
 // End-to-end integration test against a real local devnet (Yaci DevKit):
 // launch Settings, publish the engine as a reference script, create a
-// campaign, post an epoch of two shards with a short window, veto one shard,
-// claim a batch from the other, withdraw part of a vesting reward through the
-// library's vesting contract, fail to claim a leaf twice, and reclaim what is
-// left after the deadline. It is gated so it runs ONLY when a devnet is
-// available and the on-chain blueprint has been built:
+// campaign, post an epoch of three shards with a short window, veto two of
+// them in one transaction, claim a batch from the third, withdraw part of a
+// vesting reward through the library's vesting contract, fail to claim a leaf
+// twice, reclaim what is left after the deadline, and close the campaign. It
+// is gated so it runs ONLY when a devnet is available and the on-chain
+// blueprint has been built:
 //
 //   • INDEXER_URL — written to ../.env by `just -f devnet/Justfile dev`, or
 //     exported by the devnet component's ephemeral `just test`.
@@ -98,10 +102,25 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
     });
     await wallet.init();
     const address = await wallet.getChangeAddress();
-    await provider.addressTopup(address, "10"); // collateral
-    await provider.addressTopup(address, "10000");
-    await provider.addressTopup(address, "10000");
-    await poll(() => provider.fetchAddressUTxOs(address), (utxos) => utxos.length >= 3);
+    // One top-up at a time: the faucet can refuse one sent while the last is
+    // still settling ("Topup failed"), so each is retried a few times, and the
+    // next waits until the address shows the UTxO this one made.
+    const topUp = async (ada: string) => {
+      const before = (await provider.fetchAddressUTxOs(address)).length;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await provider.addressTopup(address, ada);
+          break;
+        } catch (err) {
+          if (attempt >= 5) throw err;
+          await wait(2000);
+        }
+      }
+      await poll(() => provider.fetchAddressUTxOs(address), (utxos) => utxos.length > before);
+    };
+    await topUp("10"); // collateral
+    await topUp("10000");
+    await topUp("10000");
 
     const network = await resolveNetwork(
       { network: "preview", networkId: 0, provider: { kind: "yaci", url: indexerUrl, adminUrl }, mnemonic: words },
@@ -139,10 +158,21 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
     const window = 20_000;
     const start = await chainTime(provider);
     const claimDeadline = start + 180_000;
+    // The campaign commits to its terms by hash.
+    const terms = termsHash(
+      termsToJson({
+        version: 1,
+        name: "Devnet test",
+        asset: `${"ab".repeat(28)}.44454d4f`,
+        exclude: [],
+        weight: "balance-time",
+      }),
+    );
     const created = await engine.createCampaign({
       owner: address,
       operator: paymentCredentialOf(address),
       reward: { policyId: "", assetName: "" },
+      terms,
       budget: 100_000_000n,
       window,
       vestDuration: 600_000,
@@ -154,16 +184,16 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
     const id = created.campaignId;
     const fee = created.built.outputs.find((o) => o.label === "fee");
     expect(fee?.value.lovelace).toBeGreaterThanOrEqual(1_000_000n);
-    expect((await engine.requireCampaign(id)).datum).toMatchObject({ budget: 100_000_000n, nextEpoch: 0 });
+    expect((await engine.requireCampaign(id)).datum).toMatchObject({ budget: 100_000_000n, nextEpoch: 0, terms });
 
-    // Post epoch 0: five rewards over two shards (3 + 2 leaves). The first
-    // reward is this wallet's own, so it can withdraw from vesting below.
+    // Post epoch 0: seven rewards over three shards (3 + 3 + 1 leaves). The
+    // first reward is this wallet's own, so it can withdraw from vesting below.
     const me = paymentCredentialOf(address);
     const epoch = buildEpoch({
       campaign: id,
       epoch: 0,
       maxLeaves: 3,
-      allocations: [me, ...["b2", "c3", "d4", "e5"].map(beneficiary)].map((to, i) => ({
+      allocations: [me, ...["b2", "c3", "d4", "e5", "f6", "a7"].map(beneficiary)].map((to, i) => ({
         beneficiary: to,
         amount: BigInt((i + 2) * 1_000_000),
       })),
@@ -173,18 +203,29 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
     await waitForTx(provider, postTx, address);
     await waitForTx(provider, postTx, engine.engine.address);
     expect(posted.claimableAt).toBe(posted.built.validity!.until! + window);
-    const [shard0, shard1] = await engine.shards(id, 0);
-    expect(shard0!.datum).toMatchObject({ shard: 0, root: epoch.shards[0]!.root, claimableAt: posted.claimableAt });
+    const [shard0, shard1, shard2] = await engine.shards(id, 0);
+    expect(shard0!.datum).toMatchObject({
+      shard: 0,
+      root: epoch.shards[0]!.root,
+      claimableAt: posted.claimableAt,
+      // Recovery waits for whichever ends last, vesting or the claim deadline.
+      recoveryTime: Math.max(shard0!.datum.vestEnd, claimDeadline) + 60_000,
+    });
     expect((await engine.requireCampaign(id)).datum).toMatchObject({
       budget: 100_000_000n - epoch.total,
       nextEpoch: 1,
     });
 
-    // Veto shard 1 inside its window: its token burns and its funds go home.
+    // Veto shards 1 and 2 together inside their window: both tokens burn, and
+    // each shard's funds go home in a refund tagged with that shard.
     expect(await chainTime(provider)).toBeLessThan(shard1!.datum.claimableAt);
-    const vetoed = await engine.veto(shard1!);
+    const vetoed = await engine.veto([shard1!, shard2!]);
     await waitForTx(provider, await signAndSubmit(vetoed), address);
     expect((await engine.shards(id, 0)).map((s) => s.datum.shard)).toEqual([0]);
+    const refunds = (await provider.fetchUTxOs(vetoed.txHash)).filter((u) => u.output.plutusData !== undefined);
+    expect(refunds.map((u) => outRefFromData(fromCbor(u.output.plutusData!))).sort((a, b) => a.outputIndex - b.outputIndex)).toEqual(
+      [shard1!, shard2!].map((s) => ({ txHash: s.utxo.txHash, outputIndex: s.utxo.outputIndex })),
+    );
 
     // Once claims open, claim a batch of two leaves of shard 0.
     await waitUntil(provider, posted.claimableAt);
@@ -217,8 +258,12 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
     const validFrom = builder.timeAt(builder.slotAt(await chainTime(provider)));
     expect(validFrom).toBeGreaterThan(lock.startTime);
     expect(validFrom).toBeLessThan(lock.endTime);
+    // The continuing output keeps its real min-ada, which its datum takes above
+    // the library's default.
+    const position = readVestingPosition(vesting[0]!, validFrom, (await builder.chain()).params);
+    expect(position.datum).toEqual(lock);
     const withdrawn = await builder.build(
-      claimParts({ vestingUtxo: vesting[0]!, datum: lock, validFrom }),
+      claimParts({ vestingUtxo: vesting[0]!, datum: lock, validFrom, minUtxoLovelace: position.minLovelace }),
       { payer: wallet },
     );
     const withdrawTx = await signAndSubmit(withdrawn);
@@ -248,11 +293,30 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
     const reclaimTx = await signAndSubmit(reclaimed);
     await waitForTx(provider, reclaimTx, address);
     expect(await engine.shards(id, 0)).toEqual([]);
-    const refund = reclaimed.outputs.find((o) => o.label === "refund")!;
+    const refund = reclaimed.outputs.find((o) => o.label === "refund-0")!;
     expect(refund.address).toBe(address);
     expect(refund.value.lovelace).toBeGreaterThanOrEqual(after!.datum.remaining);
     expect((await provider.fetchUTxOs(reclaimTx)).some((u) => u.input.outputIndex === refund.outputIndex)).toBe(
       true,
     );
+
+    // Close: the NFT burns, the campaign is gone, and everything it held (the
+    // unallocated budget and its deposit) is back at the funder's address,
+    // tagged with the campaign.
+    const last = await engine.requireCampaign(id);
+    const closed = await engine.close(id);
+    const closeTx = await signAndSubmit(closed);
+    await waitForTx(provider, closeTx, address);
+    expect(await engine.campaign(id)).toBeUndefined();
+    const payoutIx = closed.outputs.find((o) => o.label === "payout")!.outputIndex;
+    const payout = (await provider.fetchUTxOs(closeTx)).find((u) => u.input.outputIndex === payoutIx)!;
+    expect(payout.output.address).toBe(address);
+    const paid = BigInt(payout.output.amount.find((a) => a.unit === "lovelace")!.quantity);
+    expect(paid).toBe(last.utxo.value.lovelace);
+    expect(paid).toBeGreaterThan(last.datum.budget);
+    expect(outRefFromData(fromCbor(payout.output.plutusData!))).toEqual({
+      txHash: last.utxo.txHash,
+      outputIndex: last.utxo.outputIndex,
+    });
   }, 600_000);
 });

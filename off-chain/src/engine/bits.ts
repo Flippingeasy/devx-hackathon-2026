@@ -15,8 +15,9 @@ function byteAt(bits: string, ix: number): number {
   return parseInt(bits.slice(byte * 2, byte * 2 + 2), 16);
 }
 
-/** Is bit `ix` set? */
+/** Is bit `ix` set? A bit beyond the bitmap never is. */
 export function isClaimed(bits: string, ix: number): boolean {
+  if (Number.isInteger(ix) && ix >= 0 && Math.floor(ix / 8) * 2 >= bits.length) return false;
   return (byteAt(bits, ix) & (0x80 >> ix % 8)) !== 0;
 }
 
