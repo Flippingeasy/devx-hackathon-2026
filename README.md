@@ -178,17 +178,24 @@ rewards the holders of `DEMO-LP` in test ada, pro-rata to balance × time:
 | Post epoch 1 with two amounts altered on purpose | `795737e8aecf68ef99d9330333343f65ef5fb1e37e05f1ad93d12e6a431a47d2` |
 | The watcher flags both amounts and vetoes epoch 1 | `b3f167bd65be6add2156535716d6a8626ef9e4c46486f37ddc340e5ac76b8f36` |
 | Post the honest split as epoch 2 (80 test ada) | `4cef5466fe332a21aeddab2a98002d04e8307b81b733ee0cf8589e53d4a85f49` |
+| Claim a reward of epoch 0 into vesting | `4c5120dd19b343d120bfb67217e2dccb2ddb793a02dea0c86e7443a06e26af33` |
+| Claim another holder's reward for them, as a relayer | `4f72b1446c5139c76ddc7d2a26151db4e07b3b80819910ed4b974e553ab1125b` |
+| Withdraw what has vested, through the library's vesting contract | `89c195d53054f4562bde8d0480a47296de36edeea3879e093f684fc0c087af35` |
 
 **Short campaign** `1c5f1fa8edbc0901418f180553333a9d2b28316ab7765b14e89db96d`
-has a 30-minute claim deadline, so its whole life can run in an hour:
+had a 30-minute claim deadline, so that its whole life could run in a day:
 
 | Step | Transaction |
 |---|---|
 | Create the campaign (60 test ada) | `9d29637e89d69d93a1405c31e7246f823994f7647d8e23a840a733048a92eb13` |
 | Post epoch 0 (30 test ada) | `336f999eaa3ac9a95b92b8d66c511c147a6381ed9350620bcbeb36e997c3bc0e` |
+| Claim one reward into vesting | `affe859865f3786b43147e69b34f3ff481c37be8e86117b3b5ed1753d9c15e58` |
+| Withdraw it, fully vested | `76dc34e308dcfcb504e2eca81e4faef7b03087c8314cf18d5cd1072870f02ac1` |
+| Reclaim the unclaimed rewards after the deadline | `47d48a8adc2952f6962786656efd2e4fcc76d5718057c19c1085f785ced748a0` |
+| Close the campaign: the unallocated budget returns to the funder | `f25fac7d88338533c4555266c0c7bc95aa0528c880367276ef29f841b2ec624e` |
 
-Still to run on this deployment: claims, a withdrawal from vesting, and the
-short campaign's reclaim and close.
+Between the two campaigns, every action has run on preprod: create, post,
+veto, claim, withdraw, reclaim and close.
 
 [`demo/`](demo/README.md) holds the snapshots and splits behind every epoch,
 with the commands to recompute them.

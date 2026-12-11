@@ -1,0 +1,685 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Incentive campaign engine for Cardano</title>
+<style>
+  @page { size: 13.333in 7.5in; margin: 0; }
+
+  :root {
+    --bg: #FAFAF8;
+    --card: #FFFFFF;
+    --ink: #15181E;
+    --muted: #59606D;
+    --rule: #DADDE3;
+    --track: #ECEEF2;
+    --gray: #A3A9B5;
+    --accent: #1F4BC6;
+    --tint: #EEF2FB;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", Helvetica, Arial, sans-serif;
+    font-size: 24px;
+    line-height: 1.38;
+    font-kerning: normal;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+  p { margin: 0; }
+  p, li, td, .clib div, .nc span { text-wrap: pretty; }
+  b, strong { font-weight: 650; }
+  code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 0.92em; }
+
+  /* ---------- slide frame ---------- */
+  .slide {
+    position: relative;
+    width: 13.333in;
+    height: 7.5in;
+    overflow: hidden;
+    background: var(--bg);
+    padding: 50px 64px 0;
+    display: flex;
+    flex-direction: column;
+    break-after: page;
+    page-break-after: always;
+  }
+  .slide:last-of-type { break-after: auto; page-break-after: auto; }
+
+  h1 {
+    margin: 0;
+    font-size: 46px;
+    line-height: 1.15;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+  }
+  .lead { margin-top: 10px; font-size: 23px; color: var(--muted); }
+  .main { flex: 1; margin: 34px 0 80px; min-height: 0; }
+
+  h2 {
+    margin: 0 0 12px;
+    font-size: 26px;
+    line-height: 1.2;
+    font-weight: 700;
+  }
+  .label {
+    font-size: 22px;
+    font-weight: 650;
+    color: var(--muted);
+    letter-spacing: 0.01em;
+  }
+  .muted { color: var(--muted); }
+  .src { color: var(--muted); font-size: 22px; }
+  .accent { color: var(--accent); }
+
+  footer {
+    position: absolute;
+    left: 64px;
+    right: 64px;
+    bottom: 26px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 18px;
+    color: var(--muted);
+  }
+  footer .pg { font-variant-numeric: tabular-nums; font-weight: 600; }
+
+  .note {
+    border-left: 5px solid var(--accent);
+    background: var(--tint);
+    padding: 14px 22px;
+    font-size: 23px;
+  }
+
+  /* ---------- 1. title ---------- */
+  .s1 { justify-content: center; padding-bottom: 60px; }
+  .s1 .rule { width: 72px; height: 6px; background: var(--accent); margin-bottom: 34px; }
+  .s1 h1 { font-size: 72px; line-height: 1.06; letter-spacing: -0.025em; max-width: 1000px; }
+  .s1 .subtitle { margin-top: 26px; font-size: 32px; line-height: 1.3; color: var(--ink); max-width: 980px; }
+  .s1 .meta { margin-top: 56px; font-size: 24px; color: var(--muted); }
+  .s1 .meta + .meta { margin-top: 8px; }
+  .s1 .meta .sep { padding: 0 10px; }
+
+  /* ---------- 2. gap ---------- */
+  .s2 .main { display: grid; grid-template-columns: 712px 1fr; column-gap: 56px; }
+  .chart-title { margin: 0 0 12px; font-size: 24px; font-weight: 650; }
+  .chart-title .unit { font-weight: 400; color: var(--muted); }
+  svg.chart + .chart-title { margin-top: 30px; }
+  .chart-caption { margin-top: 10px; font-size: 22px; color: var(--muted); }
+  .callouts {
+    border-left: 1px solid var(--rule);
+    padding-left: 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 26px;
+  }
+  .callout .num {
+    font-size: 58px;
+    line-height: 1;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--accent);
+    font-variant-numeric: lining-nums;
+  }
+  .callout p { margin-top: 6px; font-size: 23px; }
+
+  /* ---------- 3. cost ---------- */
+  .rows { display: flex; flex-direction: column; }
+  .row {
+    display: grid;
+    grid-template-columns: 250px 1fr;
+    column-gap: 36px;
+    align-items: center;
+    padding: 18px 0;
+    border-top: 1px solid var(--rule);
+  }
+  .row:last-child { border-bottom: 1px solid var(--rule); }
+  .fig {
+    font-size: 50px;
+    line-height: 1.05;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--accent);
+  }
+  .fig.words { font-size: 30px; line-height: 1.15; letter-spacing: -0.005em; }
+  .row p { font-size: 23px; }
+  .row .split { display: grid; grid-template-columns: 1fr 420px; column-gap: 32px; align-items: center; }
+
+  /* ---------- 4. flow ---------- */
+  .s4 .main { display: flex; align-items: center; }
+  .flow { display: grid; grid-template-columns: repeat(6, 1fr); column-gap: 22px; width: 100%; }
+  .step .box {
+    position: relative;
+    height: 108px;
+    border: 2px solid var(--accent);
+    border-radius: 10px;
+    background: var(--card);
+    padding: 0 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .step .n { font-size: 22px; line-height: 1.1; font-weight: 700; color: var(--accent); }
+  .step .lbl { font-size: 28px; line-height: 1.2; font-weight: 700; }
+  .step .arr { position: absolute; right: -22px; top: 50%; margin-top: -10px; }
+  .step p { margin-top: 18px; font-size: 22px; line-height: 1.36; }
+
+  /* ---------- 5. table ---------- */
+  table.cap { width: 100%; border-collapse: collapse; }
+  table.cap th {
+    text-align: left;
+    font-size: 22px;
+    font-weight: 650;
+    color: var(--muted);
+    padding: 0 0 12px;
+    border-bottom: 2px solid var(--ink);
+  }
+  table.cap td {
+    vertical-align: top;
+    padding: 16px 0;
+    border-bottom: 1px solid var(--rule);
+    font-size: 23px;
+  }
+  table.cap td:first-child { width: 380px; padding-right: 36px; font-weight: 650; font-size: 24px; }
+  table.cap th:first-child { padding-right: 36px; }
+  .s5 .foot { margin-top: 22px; font-size: 23px; }
+  .s5 .foot b { color: var(--accent); }
+
+  /* ---------- 6. guarantees ---------- */
+  .s6 .main { display: grid; grid-template-columns: 1fr 432px; column-gap: 48px; margin-bottom: 0; }
+  .glist { display: flex; flex-direction: column; gap: 16px; }
+  .glist p { font-size: 23px; padding-left: 22px; position: relative; }
+  .glist p::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 12px;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--accent);
+  }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    padding: 22px 26px;
+  }
+  .s6 .panel { align-self: start; }
+  .panel ul { margin: 0; padding: 0 0 0 22px; }
+  .panel li { font-size: 22px; line-height: 1.36; }
+  .panel li + li { margin-top: 10px; }
+  .s6 .note { margin: 26px 0 80px; }
+
+  /* ---------- 7. tools ---------- */
+  .s7 .main { display: grid; grid-template-columns: 380px 1fr; grid-template-rows: 1fr auto; column-gap: 28px; row-gap: 26px; }
+  .chips { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin-top: 20px; }
+  .chip {
+    font-size: 22px;
+    padding: 5px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--rule);
+    background: var(--bg);
+  }
+  .chip.add { border-style: dashed; border-color: var(--accent); color: var(--accent); }
+  .clib { display: grid; grid-template-columns: 196px 1fr; column-gap: 24px; row-gap: 0; }
+  .clib div { padding: 12px 0; border-top: 1px solid var(--rule); font-size: 22px; }
+  .clib .nm { font-weight: 650; font-size: 23px; }
+  .cmds { grid-column: 1 / -1; display: flex; align-items: center; gap: 16px; }
+  .cmds .label { color: var(--ink); font-size: 24px; margin-right: 6px; }
+  .cmd {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 23px;
+    padding: 8px 18px;
+    border-radius: 8px;
+    background: var(--ink);
+    color: #FFFFFF;
+  }
+
+  /* ---------- 8. business ---------- */
+  .s8 .main { display: flex; flex-direction: column; gap: 30px; }
+  .top2 { display: grid; grid-template-columns: 1fr 1fr; column-gap: 48px; }
+  .bot3 {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr;
+    column-gap: 36px;
+    padding-top: 24px;
+    border-top: 1px solid var(--rule);
+  }
+  .bot3 h2 { font-size: 24px; margin-bottom: 8px; }
+  .bot3 p { font-size: 22px; line-height: 1.36; }
+  .who p { font-size: 23px; }
+  .who p + p { margin-top: 8px; }
+  .who .tag { font-weight: 650; color: var(--accent); }
+  .who .hang { display: grid; grid-template-columns: 76px 1fr; }
+  .earn { display: grid; grid-template-columns: auto 1fr; column-gap: 24px; align-items: center; }
+  .earn .big { font-size: 76px; line-height: 1; font-weight: 700; letter-spacing: -0.03em; color: var(--accent); }
+  .earn p { font-size: 23px; }
+
+  /* ---------- 9. numbers ---------- */
+  .s9 .main { display: flex; flex-direction: column; gap: 24px; margin-bottom: 0; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; column-gap: 28px; }
+  .two .panel { padding: 24px 28px; }
+  .bignum {
+    font-size: 52px;
+    line-height: 1.05;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    color: var(--accent);
+    margin: 4px 0 10px;
+  }
+  .two .panel p { font-size: 23px; }
+  .two .panel p + p { margin-top: 8px; }
+  .calc { margin-top: 14px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  .calc td { font-size: 23px; padding: 3px 0; }
+  .calc td.op { width: 34px; color: var(--muted); }
+  .s9 .note { margin-bottom: 80px; }
+
+  /* ---------- 10. next ---------- */
+  .s10 .main { display: grid; grid-template-columns: 1fr 1fr; column-gap: 64px; grid-template-rows: 1fr auto; row-gap: 26px; margin-bottom: 0; }
+  .why p { font-size: 27px; padding: 20px 0; border-top: 1px solid var(--rule); }
+  .why p:last-child { border-bottom: 1px solid var(--rule); }
+  .steps { list-style: none; margin: 0; padding: 0; }
+  .steps li {
+    position: relative;
+    padding: 0 0 30px 60px;
+    font-size: 27px;
+    min-height: 40px;
+  }
+  .steps li::before {
+    content: attr(data-n);
+    position: absolute;
+    left: 0;
+    top: 0px;
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #FFFFFF;
+    font-size: 21.5px;
+    font-weight: 700;
+    line-height: 38px;
+    text-align: center;
+  }
+  .steps li:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    left: 18px;
+    top: 40px;
+    bottom: 2px;
+    width: 2px;
+    background: var(--rule);
+  }
+  .s10 .note { grid-column: 1 / -1; margin-bottom: 80px; }
+
+  /* ---------- 11. not claimed ---------- */
+  .nc { display: flex; flex-direction: column; }
+  .nc div { padding: 18px 0; border-top: 1px solid var(--rule); }
+  .nc div:last-child { border-bottom: 1px solid var(--rule); }
+  .nc .what { display: block; font-size: 30px; font-weight: 650; line-height: 1.25; }
+  .nc .ex { display: block; margin-top: 6px; font-size: 24px; color: var(--ink); }
+  .s11 .repo { margin-top: 30px; font-size: 23px; color: var(--muted); }
+
+  /* ---------- on screen only ---------- */
+  @media screen {
+    body { background: #D9DCE1; padding: 24px 0; }
+    .slide { margin: 0 auto 24px; box-shadow: 0 2px 12px rgba(0,0,0,0.12); }
+  }
+</style>
+</head>
+<body>
+
+<!-- 1. Title -->
+<section class="slide s1">
+  <div class="rule"></div>
+  <h1>Incentive campaign engine<br>for Cardano</h1>
+  <p class="subtitle">Reward campaigns you can configure, verify and audit,<br>built on ContractsLibrary</p>
+  <p class="meta">Cardano DevX Hackathon 2026<span class="sep">·</span>live on preprod<span class="sep">·</span>github.com/Flippingeasy/devx-hackathon-2026</p>
+  <p class="meta">Team: Flippingeasy · Christiaan</p>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">1</span></footer>
+</section>
+
+<!-- 2. The gap is measured -->
+<section class="slide s2">
+  <h1>The gap is measured</h1>
+  <p class="lead">Source: AlphaGrowth, <i>Cardano DeFi Ecosystem Audit</i>, 18 September 2026</p>
+  <div class="main">
+    <div>
+      <p class="chart-title">Cardano DeFi overall <span class="unit">· score out of 100</span></p>
+      <svg class="chart" width="712" height="140" viewBox="0 0 712 140" role="img" aria-label="Cardano DeFi overall: Ethereum 96.3, Sui 72.3, Cardano 51.3 out of 100">
+        <g font-size="23" fill="#15181E">
+          <text x="0" y="26">Ethereum</text>
+          <text x="0" y="78">Sui</text>
+          <text x="0" y="130" font-weight="700">Cardano</text>
+        </g>
+        <rect x="130" y="0"   width="460" height="36" rx="4" fill="#ECEEF2"/>
+        <rect x="130" y="52"  width="460" height="36" rx="4" fill="#ECEEF2"/>
+        <rect x="130" y="104" width="460" height="36" rx="4" fill="#ECEEF2"/>
+        <rect x="130" y="0"   width="443" height="36" rx="4" fill="#A3A9B5"/>
+        <rect x="130" y="52"  width="333" height="36" rx="4" fill="#A3A9B5"/>
+        <rect x="130" y="104" width="236" height="36" rx="4" fill="#1F4BC6"/>
+        <g font-size="24" fill="#15181E" font-weight="600">
+          <text x="606" y="26">96.3</text>
+          <text x="606" y="78">72.3</text>
+          <text x="606" y="130" font-weight="700">51.3</text>
+        </g>
+      </svg>
+      <p class="chart-title">Incentive and points infrastructure <span class="unit">· score out of 100</span></p>
+      <svg class="chart" width="712" height="88" viewBox="0 0 712 88" role="img" aria-label="Incentive and points infrastructure: Ethereum 90, Cardano 28.8 out of 100">
+        <g font-size="23" fill="#15181E">
+          <text x="0" y="26">Ethereum</text>
+          <text x="0" y="78" font-weight="700">Cardano</text>
+        </g>
+        <rect x="130" y="0"  width="460" height="36" rx="4" fill="#ECEEF2"/>
+        <rect x="130" y="52" width="460" height="36" rx="4" fill="#ECEEF2"/>
+        <rect x="130" y="0"  width="414" height="36" rx="4" fill="#A3A9B5"/>
+        <rect x="130" y="52" width="132" height="36" rx="4" fill="#1F4BC6"/>
+        <g font-size="24" fill="#15181E" font-weight="600">
+          <text x="606" y="26">90</text>
+          <text x="606" y="78" font-weight="700">28.8</text>
+        </g>
+      </svg>
+      <p class="chart-caption">28.8 is the second-lowest of the audit’s 25 categories.</p>
+    </div>
+    <div class="callouts">
+      <div class="callout">
+        <div class="num">4</div>
+        <p>distribution tools found on Cardano. All of them only hand out tokens.</p>
+      </div>
+      <div class="callout">
+        <div class="num">0</div>
+        <p>campaign or attribution engines counted.</p>
+      </div>
+      <div class="callout">
+        <div class="num">0 of 4</div>
+        <p>benchmark capabilities from the audit exist in production.</p>
+      </div>
+    </div>
+  </div>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">2</span></footer>
+</section>
+
+<!-- 3. Why it costs Cardano today -->
+<section class="slide s3">
+  <h1>Why it costs Cardano today</h1>
+  <div class="main rows">
+    <div class="row">
+      <div class="fig">51–98%</div>
+      <p><b>Liquidity is rented.</b> In seven Minswap pools, rewards make up 51% to 98% of the yield. <span class="src">AlphaGrowth audit</span></p>
+    </div>
+    <div class="row">
+      <div class="fig">−41%</div>
+      <div class="split">
+        <p><b>TVL is falling.</b> Cardano DeFi TVL was $67.4M at the audit’s August cut and about $39.9M on 9 December, a fall of about 41%. <span class="src">DefiLlama</span></p>
+        <svg width="420" height="84" viewBox="0 0 420 84" role="img" aria-label="Cardano DeFi TVL: $67.4M at the August audit cut, about $39.9M on 9 December">
+          <g font-size="22" fill="#15181E">
+            <text x="0" y="23">August cut</text>
+            <text x="0" y="75">9 December</text>
+          </g>
+          <rect x="130" y="0"  width="190" height="32" rx="4" fill="#A3A9B5"/>
+          <rect x="130" y="52" width="112" height="32" rx="4" fill="#1F4BC6"/>
+          <g font-size="22" font-weight="600" fill="#15181E">
+            <text x="332" y="23">$67.4M</text>
+            <text x="254" y="75">$39.9M</text>
+          </g>
+        </svg>
+      </div>
+    </div>
+    <div class="row">
+      <div class="fig words">Not currently possible</div>
+      <p>“An auditable reconciliation of reward spend against a qualifying-TVL measure.” The audit lists this as not currently possible on Cardano.</p>
+    </div>
+    <div class="row">
+      <div class="fig">₳27M</div>
+      <p>The audit says incentive infrastructure “directly gates PRIME”, the ₳120M treasury programme, which budgets ₳27M for liquidity incentives.</p>
+    </div>
+  </div>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">3</span></footer>
+</section>
+
+<!-- 4. What we built -->
+<section class="slide s4">
+  <h1>What we built</h1>
+  <div class="main">
+    <div class="flow">
+      <div class="step">
+        <div class="box"><span class="n">1</span><span class="lbl">Lock</span>
+          <svg class="arr" width="22" height="20" viewBox="0 0 22 20"><path d="M3 10 H17 M12 5 L17 10 L12 15" fill="none" stroke="#59606D" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <p>A funder locks a budget and the campaign’s terms. The fee is paid on chain.</p>
+      </div>
+      <div class="step">
+        <div class="box"><span class="n">2</span><span class="lbl">Post</span>
+          <svg class="arr" width="22" height="20" viewBox="0 0 22 20"><path d="M3 10 H17 M12 5 L17 10 L12 15" fill="none" stroke="#59606D" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <p>Each epoch, an operator posts the rewards as Merkle sum roots.</p>
+      </div>
+      <div class="step">
+        <div class="box"><span class="n">3</span><span class="lbl">Challenge</span>
+          <svg class="arr" width="22" height="20" viewBox="0 0 22 20"><path d="M3 10 H17 M12 5 L17 10 L12 15" fill="none" stroke="#59606D" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <p>Every root waits out a challenge window. The funder or a guardian can veto it.</p>
+      </div>
+      <div class="step">
+        <div class="box"><span class="n">4</span><span class="lbl">Claim</span>
+          <svg class="arr" width="22" height="20" viewBox="0 0 22 20"><path d="M3 10 H17 M12 5 L17 10 L12 15" fill="none" stroke="#59606D" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <p>After the window, anyone claims a reward with a short proof.</p>
+      </div>
+      <div class="step">
+        <div class="box"><span class="n">5</span><span class="lbl">Vest</span>
+          <svg class="arr" width="22" height="20" viewBox="0 0 22 20"><path d="M3 10 H17 M12 5 L17 10 L12 15" fill="none" stroke="#59606D" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </div>
+        <p>Each reward vests through ContractsLibrary linear vesting.</p>
+      </div>
+      <div class="step">
+        <div class="box"><span class="n">6</span><span class="lbl">Return</span></div>
+        <p>After the deadline, whatever was never claimed returns to the funder.</p>
+      </div>
+    </div>
+  </div>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">4</span></footer>
+</section>
+
+<!-- 5. The four capabilities -->
+<section class="slide s5">
+  <h1>The four capabilities the audit found missing</h1>
+  <div class="main">
+    <table class="cap">
+      <thead>
+        <tr><th>The audit says Cardano lacks</th><th>What this project does</th></tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Campaign configuration</td>
+          <td>A campaign’s budget, reward asset, challenge window, vesting schedule, deadline and a hash of its reward rules live on chain.</td>
+        </tr>
+        <tr>
+          <td>On-chain attribution of rewards to a campaign</td>
+          <td>Every reward is paid from a shard that names its campaign and epoch.</td>
+        </tr>
+        <tr>
+          <td>Verifiable reward accounting</td>
+          <td>Reward lists are published and bound to the chain by their roots. Anyone with balance snapshots can recompute an epoch under the campaign’s rules.</td>
+        </tr>
+        <tr>
+          <td>Public campaign reporting</td>
+          <td>The web app and the <code>report</code> command reconcile what each campaign funded, allocated and paid against the balances that earned it.</td>
+        </tr>
+      </tbody>
+    </table>
+    <p class="foot"><b>Not yet built:</b> proving on chain which deposits a campaign attracted.</p>
+  </div>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">5</span></footer>
+</section>
+
+<!-- 6. What the contract guarantees -->
+<section class="slide s6">
+  <h1>What the contract guarantees</h1>
+  <div class="main">
+    <div class="glist">
+      <p><b>Solvent.</b> A shard can never pay out more than it was funded with: every node of the reward tree commits to the sums beneath it.</p>
+      <p><b>Pays once.</b> Each reward pays once, for its exact amount, to its beneficiary, on the campaign’s vesting schedule.</p>
+      <p><b>Never early.</b> Nothing pays before the challenge window closes.</p>
+      <p><b>Fee on chain.</b> The fee is taken on chain, rounded up, and never above 10%, whatever the settings say.</p>
+      <p><b>Safe pause.</b> A pause stops new money and new epochs. Claims, vetoes and refunds always stay available.</p>
+    </div>
+    <div class="panel">
+      <h2>Evidence</h2>
+      <ul>
+        <li>About 100 unit tests and 10 randomised property tests on the validator</li>
+        <li>Every transaction builder is run against the compiled validator</li>
+        <li>An end-to-end run on a local devnet in CI</li>
+        <li>A full campaign life cycle on preprod</li>
+      </ul>
+    </div>
+  </div>
+  <p class="note"><b>Plainly:</b> it has not been audited, and ContractsLibrary itself is a pre-release.</p>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">6</span></footer>
+</section>
+
+<!-- 7. Built with the required tools -->
+<section class="slide s7">
+  <h1>Built with the required tools</h1>
+  <div class="main">
+    <div class="panel">
+      <h2>cardano-init</h2>
+      <p style="font-size:23px">The project is its generated scaffold, extended component by component.</p>
+      <div class="chips">
+        <span class="chip">on-chain</span>
+        <span class="chip">off-chain</span>
+        <span class="chip">devnet</span>
+        <span class="chip add">+ frontend</span>
+      </div>
+    </div>
+    <div class="panel">
+      <h2>ContractsLibrary, three contracts</h2>
+      <div class="clib">
+        <div class="nm">Settings</div>
+        <div>Holds the engine’s parameters (fee rate, fee address, guardian, minimum window, pause) and changes them through propose, delay, apply.</div>
+        <div class="nm">Linear vesting</div>
+        <div>Receives every claim; beneficiaries withdraw with the library’s own claim.</div>
+        <div class="nm">Authorization</div>
+        <div>Makes the funder, operator and guardian credentials, so each can be a key, a smart wallet or a DAO.</div>
+      </div>
+    </div>
+    <div class="cmds">
+      <span class="label">One command each:</span>
+      <span class="cmd">just build</span>
+      <span class="cmd">just test</span>
+      <span class="cmd">just frontend</span>
+    </div>
+  </div>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">7</span></footer>
+</section>
+
+<!-- 8. Who pays, and how it earns -->
+<section class="slide s8">
+  <h1>Who pays, and how it earns</h1>
+  <div class="main">
+    <div class="top2">
+      <div class="who">
+        <h2>Who pays</h2>
+        <p>Whoever funds incentives.</p>
+        <p class="hang"><span class="tag">First</span>PRIME’s operating group, whose performance fees are tied to verified growth in qualifying TVL.</p>
+        <p class="hang"><span class="tag">Then</span>protocols that already pay emissions.</p>
+      </div>
+      <div>
+        <h2>How it earns</h2>
+        <div class="earn">
+          <div class="big">2%</div>
+          <p>A fee on every campaign budget, collected on chain when the funds are deposited. 2% on the preprod deployment.</p>
+        </div>
+      </div>
+    </div>
+    <div class="bot3">
+      <div>
+        <h2>Benchmark</h2>
+        <p>Merkl, the audit’s reference product, charges <b>3%</b>, falling to <b>1.5%</b> at volume and <b>0.5%</b> for airdrops, and earns about <b>$1.84M a year</b> (DefiLlama).</p>
+      </div>
+      <div>
+        <h2>Later</h2>
+        <p>A premium for managed campaigns (we run the reward computation and the watcher), and revenue shares for partners who bring capital.</p>
+      </div>
+      <div>
+        <h2>Why a fee, not a subscription</h2>
+        <p>In 2026 the products priced as a share of the flow they handle kept earning; standalone tooling sold by subscription did not (Sablier entered maintenance mode; Tally wound down).</p>
+      </div>
+    </div>
+  </div>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">8</span></footer>
+</section>
+
+<!-- 9. The numbers -->
+<section class="slide s9">
+  <h1>The numbers, without a forecast</h1>
+  <div class="main">
+    <div class="two">
+      <div class="panel">
+        <h2>Break-even</h2>
+        <div class="bignum">≈ ₳390,000 a month</div>
+        <p>Every $1,000 of monthly running cost needs about ₳390,000 of incentives routed through the engine each month.</p>
+        <p class="muted">At a 2% fee and ADA at about $0.13.</p>
+      </div>
+      <div class="panel">
+        <h2>Upper bound from one customer</h2>
+        <p>If all of PRIME’s ₳27M of liquidity incentives ran through the engine over eight months:</p>
+        <table class="calc">
+          <tr><td class="op"></td><td>about <b>₳3.4M</b> a month</td></tr>
+          <tr><td class="op">×</td><td>a fee of 1.5% to 3%</td></tr>
+          <tr><td class="op">=</td><td><b class="accent">₳51,000 to ₳101,000 a month</b></td></tr>
+          <tr><td class="op">≈</td><td><b>$6,500 to $13,000</b> a month</td></tr>
+        </table>
+      </div>
+    </div>
+    <p>Running costs are small: an indexer, a watcher and the transaction fees of posting epochs.</p>
+  </div>
+  <p class="note">This is a lean business that grows with Cardano DeFi, not a venture forecast. Nothing confirms that PRIME will use a third-party engine.</p>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">9</span></footer>
+</section>
+
+<!-- 10. Why now, and what comes next -->
+<section class="slide s10">
+  <h1>Why now, and what comes next</h1>
+  <div class="main">
+    <div class="why">
+      <h2>Why now</h2>
+      <p>The category scores <b>28.8</b>, with <b>zero</b> engines.</p>
+      <p>PRIME’s incentive phase is opening.</p>
+      <p>Rented liquidity leaves when subsidies end.</p>
+    </div>
+    <div>
+      <h2>Next, in order</h2>
+      <ol class="steps">
+        <li data-n="1">A small funded campaign on mainnet</li>
+        <li data-n="2">An audit</li>
+        <li data-n="3">Proof on chain of which deposits a campaign attracted</li>
+        <li data-n="4">Partner codes that share fees with whoever brings the capital</li>
+      </ol>
+    </div>
+    <p class="note">The same claim path can later pay revenue shares to token holders and loyalty rewards.</p>
+  </div>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">10</span></footer>
+</section>
+
+<!-- 11. What we do not claim -->
+<section class="slide s11">
+  <h1>What we do not claim</h1>
+  <div class="main">
+    <div class="nc">
+      <div><span class="what">That rewards are Sybil-proof.</span><span class="ex">They are neutral to wallet splitting, which is weaker.</span></div>
+      <div><span class="what">That the code is audited.</span></div>
+      <div><span class="what">That this is the first such engine.</span><span class="ex">The audit counted none, and our searches found none.</span></div>
+      <div><span class="what">Any revenue beyond the arithmetic shown.</span></div>
+    </div>
+    <p class="repo">github.com/Flippingeasy/devx-hackathon-2026<span style="padding:0 10px">·</span>live on preprod</p>
+  </div>
+  <footer><span>Incentive campaign engine for Cardano</span><span class="pg">11</span></footer>
+</section>
+
+</body>
+</html>
