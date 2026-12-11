@@ -1,0 +1,5 @@
+# trix's runtime state: the devnet's node data and the compiled interface.
+.tx3
+# The TypeScript client `trix codegen` generates from main.tx3.
+codegen/
+node_modules/

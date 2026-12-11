@@ -1,0 +1,27 @@
+{
+  "name": "devx-hackathon-2026-tx3",
+  "version": "0.0.0",
+  "description": "Devnet tests for the Tx3 definition of Sluice, the incentive campaign engine",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "devx-hackathon-2026-off-chain": "file:../off-chain",
+    "tx3-sdk": "0.15.0"
+  },
+  "devDependencies": {
+    "@noble/curves": "^1.4.0",
+    "@noble/hashes": "^1.4.0",
+    "@types/node": "^22.0.0",
+    "bech32": "^2.0.0",
+    "typescript": "^5.0.0",
+    "vitest": "^2.0.0"
+  }
+}

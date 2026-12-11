@@ -1,8 +1,8 @@
 # Builds every component and runs every test, including the end-to-end run on
 # a local Yaci devnet. CARDANO_INIT_REQUIRE_DEVNET=1 turns the devnet test's
 # graceful skip into a failure, so a green run means the devnet came up and a
-# campaign's whole life ran on it. The tool setup follows cardano-init's own
-# devnet workflow.
+# campaign's whole life ran on it; REQUIRE_TX3=1 does the same for the Tx3
+# templates. The tool setup follows cardano-init's own devnet workflow.
 name: CI
 
 on:
@@ -63,7 +63,16 @@ jobs:
             ~/.yaci-cli/components
           key: yaci-downloads-${{ runner.os }}-${{ runner.arch }}-${{ steps.yaci.outputs.version }}
 
+      # The Tx3 templates are checked and run on a devnet of their own. The
+      # token only lifts the rate limit on the release download.
+      - name: Install the Tx3 toolchain
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: just -f tx3/Justfile toolchain
+
       - name: Build
+        env:
+          REQUIRE_TX3: "1"
         run: just build
 
       # The committed blueprint is what the off-chain code and the frontend
@@ -74,6 +83,7 @@ jobs:
       - name: Test
         env:
           CARDANO_INIT_REQUIRE_DEVNET: "1"
+          REQUIRE_TX3: "1"
         run: just test
 
       - name: Keep the devnet log

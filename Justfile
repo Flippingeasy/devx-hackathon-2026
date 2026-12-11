@@ -48,20 +48,32 @@ test-frontend:
 frontend:
     @just -f frontend/Justfile dev
 
+# --- Tx3 (transaction templates) ---
+# Both need the Tx3 toolchain (`just -f tx3/Justfile toolchain`); without it
+# each says so in one line and succeeds.
+build-tx3:
+    @echo '{{BOLD + CYAN}}▶ tx3 · checking · Tx3{{NORMAL}}'
+    @just -f tx3/Justfile build
+
+test-tx3:
+    @echo '{{BOLD + CYAN}}▶ tx3 · devnet tests · Tx3{{NORMAL}}'
+    @just -f tx3/Justfile test
+
 # --- Aggregate tasks ---
-build: build-on-chain build-off-chain build-frontend
+build: build-on-chain build-off-chain build-frontend build-tx3
     @echo '{{BOLD + GREEN}}✓ Build complete{{NORMAL}}'
 
 # Build the blueprint first (consumers read ../blueprint/plutus.json), then run
 # each component's tests in role order. A fullstack `protocol` component is the
 # blueprint producer, so it builds and tests first.
-test: build-on-chain test-on-chain test-off-chain test-frontend test-integration
+test: build-on-chain test-on-chain test-off-chain test-frontend test-integration test-tx3
     @echo '{{BOLD + BLACK + BG_GREEN}}  ✓  All tests passed  {{NORMAL}}'
 
 clean:
     just -f on-chain/Justfile clean
     just -f off-chain/Justfile clean
     just -f frontend/Justfile clean
+    just -f tx3/Justfile clean
     just -f devnet/Justfile clean
     rm -f blueprint/plutus.json
     @echo '{{BOLD + GREEN}}✓ Clean complete{{NORMAL}}'

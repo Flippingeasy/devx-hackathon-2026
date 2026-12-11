@@ -1,0 +1,31 @@
+# Tx3 component: the transactions of Sluice, the incentive campaign engine, as
+# Tx3 templates, a second off-chain implementation beside ../off-chain. See
+# ./README.md.
+# Part of devx-hackathon-2026
+#
+# `build` and `test` need the Tx3 toolchain (trix, and the dolos it runs as a
+# devnet). Without it each prints one line and succeeds, so the project's
+# `just build` and `just test` pass on a machine that does not have it. The
+# work is in scripts/tx3.sh.
+
+# Check main.tx3 and generate its TypeScript client into codegen/.
+build:
+    @sh scripts/tx3.sh build
+
+# Check main.tx3, run every template on a throwaway devnet, and replay the transactions through Aiken.
+test:
+    @sh scripts/tx3.sh test
+
+# The pin is the release this component was written and tested with: tx3up
+# 0.8.0 and toolchain release sha-3f2296a, which gave trix 0.28.0, tx3c 0.25.0
+# and dolos 1.6.6. tx3up installs under ~/.tx3 and adds that to PATH in your
+# shell profile.
+#
+# Install the Tx3 toolchain (trix, tx3c, dolos) at the release this component is tested with.
+toolchain:
+    curl -LsSf https://github.com/tx3-lang/tx3up/releases/download/v0.8.0/tx3up-installer.sh | sh
+    PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH" tx3up install --release sha-3f2296a
+
+# Remove the dependencies, the generated client and trix's state.
+clean:
+    @rm -rf node_modules codegen .tx3

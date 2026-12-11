@@ -1,0 +1,1207 @@
+// Sluice, the incentive campaign engine — Tx3 off-chain.
+//
+// Reference Tx3 implementation of the engine's action set, mirroring the
+// on-chain validator in `on-chain/validators/engine.ak` (types in
+// `on-chain/lib/engine/types.ak`) and the MeshJS builders in
+// `off-chain/src/engine/builders.ts`. The normative spec is
+// `spec/campaign-engine.md`; the templates follow its "Transactions" section.
+//
+// The engine is one Plutus V3 script. Its spend handler guards campaign and
+// shard UTxOs, and its mint handler issues the campaign NFT (`#00 ‖ id`) and
+// the shard tokens (`#01 ‖ id`), so its hash is both the payment credential of
+// the engine address and the policy id of those tokens:
+//
+//   create_campaign   the funder spends the seed, mints the campaign NFT,
+//                     locks the budget with the campaign datum and pays the
+//                     fee on it, tagged with the seed
+//   top_up            the funder adds budget and pays the fee on the amount
+//                     added, tagged with the campaign input
+//   post_epoch        the operator moves part of the budget into a shard: a
+//                     Merkle sum root, the total it commits to and an empty
+//                     bitmap, under one freshly minted shard token
+//   veto              before claims open, the funder burns a pending shard's
+//                     token and takes back all the shard holds, tagged with
+//                     the shard input
+//   veto_by_guardian  the same veto, authorized by the Settings guardian
+//   claim             once the challenge window has closed, anyone pays one
+//                     leaf into linear vesting for its beneficiary and
+//                     returns the rest to the shard
+//   reclaim           after the claim deadline, anyone returns what a shard
+//                     still holds to the funder
+//   close             the funder burns the campaign NFT and takes back the
+//                     unallocated budget, tagged with the campaign input
+//
+// Outputs are positional: every redeemer names the outputs it answers for by
+// index. Here each index is the output's own name, which Tx3 lowers to its
+// position in the transaction, so a redeemer cannot point at the wrong one.
+//
+// Time. The validator reads "now" from the validity range: its finite upper
+// bound for creation, posts and vetoes, its finite lower bound for claims and
+// reclaims. Those transactions carry the slot of that bound.
+//
+// SCOPE — one shard, one leaf, ada rewards. Tx3 templates are static: a
+// template has a fixed set of inputs and outputs and cannot repeat one for
+// each item of a list. Each template is therefore the smallest real shape of
+// its action. `post_epoch` posts an epoch of one shard, where the validator
+// allows up to 16; `claim` pays one leaf of one shard, where it allows a batch
+// from several; `veto` and `reclaim` take one shard, where it allows several
+// of one campaign. The reward is ada. With a token reward an output holds its
+// reward and its min-ada as two assets, where with ada they are one, and a
+// static template cannot choose between the two shapes: a campaign that
+// rewards a token needs templates of its own. Batches and token rewards stay
+// with the MeshJS builders, whose tests cover them.
+//
+// SCOPE — key-authorized paths only. The on-chain `authorization.is_authorized`
+// accepts a key credential (a required signer) or a script credential (a
+// withdraw-0 reward withdrawal). Tx3 has no runtime key-vs-script branch and
+// cannot wire a withdrawal for a script hash read from a datum, so, like the
+// library's vesting and DAO references, this protocol implements the
+// key-authorized paths only: `Funder`, `Operator` and `Guardian` are bound to
+// the key credentials the datums record. A role held by a smart wallet or a
+// DAO goes through the MeshJS builders (`authorizer`).
+//
+// SCOPE — a fee output is always made. The validator asks for none when the
+// fee due is 0, and the MeshJS builders then leave it out. A Tx3 output that
+// carries a datum cannot be optional, so `create_campaign` and `top_up` always
+// pay one: under a Settings rate of 0, use the MeshJS builders.
+//
+// SCOPE — the engine script travels in the transaction, as a witness. The
+// MeshJS builders can also read it from a reference output.
+//
+// CALLER-SUPPLIED VALUES. A Tx3 expression can add, subtract, multiply, divide
+// and concatenate bytes. It cannot hash, compare, take a minimum or a maximum,
+// or set a bit. What the validator checks and Tx3 cannot compute is therefore
+// a parameter, and each one says exactly what to pass where it is declared:
+//   campaign_id        a blake2b_224 hash of the seed's reference
+//   fee_lovelace       the fee, rounded up at a capped rate, or the fee
+//                      output's min-ada when that is more
+//   until_ms           the POSIX time of `until_slot`, which the resolver's
+//                      `slot_to_time` does not give; the shard's
+//                      `claimable_at`, `vest_start` and `vest_end` follow
+//                      from it
+//   recovery_time      the later of two times, plus the grace
+//   empty_bitmap       zero bytes of a computed length
+//   claimed_after      the shard's bitmap with one more bit set
+//   proof              a Merkle sum proof
+//   shard_datum        the shard's datum: Tx3 reads fields only from a type
+//                      with one constructor, and a shard is the second of
+//                      `EngineDatum`
+//   vesting_lovelace   the leaf's amount, or the vesting output's min-ada when
+//                      that is more
+//   *_out_ref          a `UtxoRef` again, as the validator's `OutputReference`:
+//                      the resolver cannot read the parts of a `UtxoRef`
+// The MeshJS library computes them (`campaignId`, `depositFee`, `buildTree`,
+// `emptyBitmap`, `setClaimed`). The templates check none of them, where the
+// MeshJS builders refuse a bad build with its reason: a wrong value is caught
+// by the validator.
+//
+// Datum / redeemer CBOR layout (must match the Aiken blueprint; constructor
+// indices follow declaration order):
+//   Credential      = Constr 0 [key hash] | Constr 1 [script hash]
+//   StakeCredential = Inline = Constr 0 [Credential]
+//                   | Pointer = Constr 1 [slot, tx index, certificate index]
+//   Option          = Some = Constr 0 [x] | None = Constr 1 []
+//   Bool            = False = Constr 0 [] | True = Constr 1 []
+//   Address         = Constr 0 [payment Credential, Option<StakeCredential>]
+//   OutputReference = Constr 0 [transaction id, output index]
+//   EngineParams    = Constr 0 [paused, fee_bps, fee_address, guardian,
+//                               min_window]
+//   ProtocolSettings, the Settings `current` value
+//                   = Constr 0 [EngineParams]
+//   EngineDatum     = Campaign = Constr 0 [CampaignDatum]
+//                   | Shard = Constr 1 [ShardDatum]
+//   CampaignDatum   = Constr 0 [id, owner, operator, reward_policy,
+//                               reward_name, terms, budget, window,
+//                               vest_duration, recovery_grace, claim_deadline,
+//                               next_epoch]
+//   ShardDatum      = Constr 0 [campaign, epoch, shard, root, total,
+//                               remaining, leaves, claimed, claimable_at,
+//                               claim_deadline, owner, reward_policy,
+//                               reward_name, vest_start, vest_end,
+//                               recovery_time]
+//   SpendAction     = PostEpoch = Constr 0 [cont_ix, [ShardSpec]]
+//                   | TopUp = Constr 1 [cont_ix, amount, fee_ix]
+//                   | Close = Constr 2 [out_ix]
+//                   | Claim = Constr 3 [cont_ix, [ClaimItem]]
+//                   | Veto = Constr 4 [out_ix]
+//                   | Reclaim = Constr 5 [out_ix]
+//   MintAction      = CreateCampaign = Constr 0 [seed, out_ix, fee_ix]
+//                   | MintShards = Constr 1 [] | BurnTokens = Constr 2 []
+//   ShardSpec       = Constr 0 [root, total, leaves]
+//   ClaimItem       = Constr 0 [index, beneficiary, amount, [ProofStep]]
+//   ProofStep       = Constr 0 [hash, sum, left]
+//   VestingDatum    = Constr 0 [beneficiary, locker, [VestedAsset],
+//                               start_time, end_time, recovery_time]
+//   VestedAsset     = Constr 0 [policy, name, total]
+//   tag             = the OutputReference of the input a fee, refund or
+//                     payout answers for, as that output's inline datum
+
+env {
+    /// Hash of the parameterized engine validator: the payment credential of
+    /// the engine address and the policy id of the campaign NFT and the shard
+    /// tokens.
+    engine_hash: Bytes,
+    /// The parameterized engine validator, as the single-CBOR flat script.
+    engine_script: Bytes,
+}
+
+/// The campaign's funder, bound to the address the campaign datum records as
+/// `owner`. Its key authorizes top-ups, vetoes and closing, and refunds and
+/// payouts are paid to exactly this address. Where the funder does not sign
+/// (`veto_by_guardian`, `reclaim`), the address alone is enough.
+party Funder;
+
+/// Posts epoch roots: the key credential the campaign datum records as
+/// `operator`.
+party Operator;
+
+/// May veto any pending shard: the key credential Settings records as
+/// `guardian`.
+party Guardian;
+
+/// Whoever submits a claim or a reclaim, and pays for it. Anyone, at a key
+/// address: a claim shares its transaction with no script but the engine.
+party Relayer;
+
+/// The engine script address (holds campaign and shard UTxOs). A continuation
+/// must return to the address of the UTxO it continues, so bind that one.
+party Engine;
+
+/// The ContractsLibrary linear vesting script address, with no stake part.
+party Vesting;
+
+/// Where fees are paid: the address Settings records as `fee_address`.
+party Treasury;
+
+// ------------------------------------------------------------------- types
+
+// `Credential` in the Aiken sense: constructor 0 is a key credential,
+// constructor 1 a script credential. The carried value is a Blake2b-224 hash.
+type Credential {
+    Key {
+        hash: Bytes,
+    },
+    Script {
+        hash: Bytes,
+    },
+}
+
+// `StakeCredential` (`Referenced<Credential>`): an inline credential or a
+// chain pointer. The engine refuses a pointer in a campaign owner's address.
+type StakeCredential {
+    Inline {
+        credential: Credential,
+    },
+    Pointer {
+        slot_number: Int,
+        transaction_index: Int,
+        certificate_index: Int,
+    },
+}
+
+// `Option<StakeCredential>` — `Some` is constructor 0, `None` constructor 1.
+type OptionalStakeCredential {
+    Some {
+        value: StakeCredential,
+    },
+    None,
+}
+
+// `Address` as a Plutus script sees it: no network id. Tx3's own `Address` is
+// the bech32 form outputs are paid to, so the datum form has its own name.
+type PlutusAddress {
+    payment_credential: Credential,
+    stake_credential: OptionalStakeCredential,
+}
+
+// `OutputReference` as Aiken encodes it (`Constr 0 [txid, index]`): the seed
+// in the `CreateCampaign` redeemer, and the tag on fee, refund and payout
+// outputs.
+type OutputReference {
+    transaction_id: Bytes,
+    output_index: Int,
+}
+
+// The engine's parameters, which the validator reads from the Settings UTxO
+// as a reference input: the pause flag, the fee rate in basis points and
+// where fees are paid, who may veto any pending shard, and the shortest
+// challenge window a campaign may use, in milliseconds.
+type EngineParams {
+    paused: Bool,
+    fee_bps: Int,
+    fee_address: PlutusAddress,
+    guardian: Credential,
+    min_window: Int,
+}
+
+// The Settings `current` value. The library's `settings_typed` only accepts
+// `Constr 0 [_]`, so the parameters are wrapped in a single-field record.
+type ProtocolSettings {
+    params: EngineParams,
+}
+
+// A funded campaign: the unallocated budget plus the campaign NFT. Times are
+// POSIX milliseconds, durations are milliseconds.
+type CampaignDatum {
+    // 28 bytes: blake2b_224(seed transaction id ‖ u16be(seed output index)).
+    id: Bytes,
+    owner: PlutusAddress,
+    operator: Credential,
+    // The reward asset. Ada is the empty policy id and the empty name.
+    reward_policy: Bytes,
+    reward_name: Bytes,
+    // 32 bytes: blake2b_256 of the campaign's published terms.
+    terms: Bytes,
+    // Unallocated budget held by the campaign UTxO.
+    budget: Int,
+    window: Int,
+    vest_duration: Int,
+    recovery_grace: Int,
+    claim_deadline: Int,
+    next_epoch: Int,
+}
+
+// One shard of one epoch: a Merkle sum root, the funds it commits, and a
+// bitmap of the leaves already paid.
+type ShardDatum {
+    // The campaign's id.
+    campaign: Bytes,
+    epoch: Int,
+    shard: Int,
+    // 32 bytes: the Merkle sum root over the shard's leaves.
+    root: Bytes,
+    // The sum the root commits to, and what of it is still unclaimed.
+    total: Int,
+    remaining: Int,
+    leaves: Int,
+    // ceil(leaves / 8) bytes: bit i is byte i / 8, mask 0x80 >> (i % 8).
+    claimed: Bytes,
+    claimable_at: Int,
+    claim_deadline: Int,
+    owner: PlutusAddress,
+    reward_policy: Bytes,
+    reward_name: Bytes,
+    vest_start: Int,
+    vest_end: Int,
+    recovery_time: Int,
+}
+
+// The inline datum of every engine UTxO.
+type EngineDatum {
+    Campaign {
+        campaign: CampaignDatum,
+    },
+    Shard {
+        shard: ShardDatum,
+    },
+}
+
+// The `Campaign` case of `EngineDatum` on its own: the same
+// `Constr 0 [CampaignDatum]`. Tx3 reads fields only from a type with a single
+// constructor, so a campaign input is typed with this to read its datum.
+type CampaignState {
+    campaign: CampaignDatum,
+}
+
+// What the operator posts for one shard.
+type ShardSpec {
+    root: Bytes,
+    total: Int,
+    leaves: Int,
+}
+
+// One step of a Merkle sum proof: the sibling's hash and sum, and whether the
+// sibling sits on the left.
+type ProofStep {
+    hash: Bytes,
+    sum: Int,
+    left: Bool,
+}
+
+// One leaf being claimed.
+type ClaimItem {
+    index: Int,
+    beneficiary: Credential,
+    amount: Int,
+    proof: List<ProofStep>,
+}
+
+// Redeemer of the spend handler.
+type SpendAction {
+    PostEpoch {
+        cont_ix: Int,
+        shards: List<ShardSpec>,
+    },
+    TopUp {
+        cont_ix: Int,
+        amount: Int,
+        fee_ix: Int,
+    },
+    Close {
+        out_ix: Int,
+    },
+    Claim {
+        cont_ix: Int,
+        claims: List<ClaimItem>,
+    },
+    Veto {
+        out_ix: Int,
+    },
+    Reclaim {
+        out_ix: Int,
+    },
+}
+
+// Redeemer of the mint handler.
+type MintAction {
+    CreateCampaign {
+        seed: OutputReference,
+        out_ix: Int,
+        fee_ix: Int,
+    },
+    MintShards,
+    BurnTokens,
+}
+
+// One asset of a ContractsLibrary vesting bundle with its original total.
+type VestedAsset {
+    policy: Bytes,
+    name: Bytes,
+    total: Int,
+}
+
+// The ContractsLibrary linear vesting datum. The engine pins every field of
+// it on a claim's vesting output.
+type VestingDatum {
+    beneficiary: Credential,
+    locker: Credential,
+    vesting: List<VestedAsset>,
+    start_time: Int,
+    end_time: Int,
+    recovery_time: Int,
+}
+
+// --------------------------------------------------------- create campaign
+
+/// Create a campaign: spend the seed, mint the campaign NFT, lock the budget
+/// with the campaign datum, and pay the fee on the budget, tagged with the
+/// seed.
+tx create_campaign(
+    /// The UTxO the campaign id derives from. It is spent, so no other
+    /// campaign can share the id. It also pays for the whole transaction: it
+    /// must hold the budget, the fee payment, the campaign's min-ada deposit
+    /// and the transaction fee.
+    seed: UtxoRef,
+    /// `seed` again, as the validator's `OutputReference`: it goes into the
+    /// redeemer and tags the fee output.
+    seed_out_ref: OutputReference,
+    /// The Settings UTxO, read as a reference input.
+    settings_ref: UtxoRef,
+    /// 28 bytes: blake2b_224(seed transaction id ‖ seed output index as two
+    /// big-endian bytes).
+    campaign_id: Bytes,
+    /// The funder's address as the datum records it. Refunds and payouts are
+    /// paid to exactly this address, so it must be the one `Funder` is bound
+    /// to.
+    owner: PlutusAddress,
+    /// Who posts epoch roots.
+    operator: Credential,
+    /// 32 bytes: blake2b_256 of the campaign's published terms file.
+    terms: Bytes,
+    /// Lovelace locked as the campaign's budget.
+    budget: Int,
+    /// Challenge window of every epoch, in ms; at least Settings'
+    /// `min_window`.
+    window: Int,
+    /// Length of each claim's vesting, in ms.
+    vest_duration: Int,
+    /// In ms: how long after both the vesting and the claim deadline have
+    /// passed the funder may recover what a claimant never withdrew.
+    recovery_grace: Int,
+    /// POSIX ms. Later than the start of `until_slot` plus `window`.
+    claim_deadline: Int,
+    /// Lovelace the fee output holds: the fee due on the budget,
+    /// ceil(budget × min(fee_bps, 1000) / 10000) at the Settings rate, or the
+    /// output's min-ada when that is more.
+    fee_lovelace: Int,
+    /// Slot of the validity upper bound, which the validator reads as "now".
+    until_slot: Int,
+) {
+    locals {
+        nft: concat(0x00, campaign_id),
+    }
+
+    reference settings {
+        ref: settings_ref,
+    }
+
+    input funding {
+        from: Funder,
+        ref: seed,
+        min_amount: Ada(budget) + min_utxo(campaign_out) + Ada(fee_lovelace) + fees,
+    }
+
+    mint {
+        amount: AnyAsset(engine_hash, nft, 1),
+        redeemer: MintAction::CreateCampaign {
+            seed: seed_out_ref,
+            out_ix: campaign_out,
+            fee_ix: fee_out,
+        },
+    }
+
+    // The budget, the NFT, and the output's min-ada on top as a deposit: the
+    // whole budget can then be allocated without the output falling below
+    // the ledger's minimum.
+    output campaign_out {
+        to: Engine,
+        amount: Ada(budget) + min_utxo(campaign_out) + AnyAsset(engine_hash, nft, 1),
+        datum: EngineDatum::Campaign {
+            campaign: CampaignDatum {
+                id: campaign_id,
+                owner: owner,
+                operator: operator,
+                // Ada: the empty policy id and the empty asset name.
+                reward_policy: "",
+                reward_name: "",
+                terms: terms,
+                budget: budget,
+                window: window,
+                vest_duration: vest_duration,
+                recovery_grace: recovery_grace,
+                claim_deadline: claim_deadline,
+                next_epoch: 0,
+            },
+        },
+    }
+
+    output fee_out {
+        to: Treasury,
+        amount: Ada(fee_lovelace),
+        datum: seed_out_ref,
+    }
+
+    output {
+        to: Funder,
+        amount: funding - Ada(budget) - min_utxo(campaign_out) - Ada(fee_lovelace) - fees,
+    }
+
+    validity {
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Funder,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: engine_script,
+    }
+}
+
+// ------------------------------------------------------------------ top up
+
+/// Add `amount` to a campaign's budget and pay the fee on it, tagged with the
+/// campaign input. The continuation reproduces the datum except
+/// `budget += amount` and holds `amount` more lovelace.
+tx top_up(
+    /// The campaign UTxO.
+    campaign_ref: UtxoRef,
+    /// `campaign_ref` again, as the validator's `OutputReference`: the tag of
+    /// the fee output.
+    campaign_out_ref: OutputReference,
+    /// The Settings UTxO, read as a reference input.
+    settings_ref: UtxoRef,
+    /// Lovelace added to the budget.
+    amount: Int,
+    /// Lovelace the fee output holds: the fee due on the amount,
+    /// ceil(amount × min(fee_bps, 1000) / 10000) at the Settings rate, or the
+    /// output's min-ada when that is more.
+    fee_lovelace: Int,
+) {
+    reference settings {
+        ref: settings_ref,
+    }
+
+    input campaign_in {
+        from: Engine,
+        ref: campaign_ref,
+        datum_is: CampaignState,
+        redeemer: SpendAction::TopUp {
+            cont_ix: campaign_out,
+            amount: amount,
+            fee_ix: fee_out,
+        },
+    }
+
+    input funding {
+        from: Funder,
+        min_amount: Ada(amount) + Ada(fee_lovelace) + fees,
+    }
+
+    output campaign_out {
+        to: Engine,
+        amount: campaign_in + Ada(amount),
+        datum: EngineDatum::Campaign {
+            campaign: CampaignDatum {
+                budget: campaign_in.campaign.budget + amount,
+                ...campaign_in.campaign
+            },
+        },
+    }
+
+    output fee_out {
+        to: Treasury,
+        amount: Ada(fee_lovelace),
+        datum: campaign_out_ref,
+    }
+
+    output {
+        to: Funder,
+        amount: funding - Ada(amount) - Ada(fee_lovelace) - fees,
+    }
+
+    collateral {
+        from: Funder,
+        min_amount: fees,
+    }
+
+    signers {
+        Funder,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: engine_script,
+    }
+}
+
+// -------------------------------------------------------------- post epoch
+
+/// Post the campaign's next epoch as one shard. The campaign continues with
+/// `budget -= total` and `next_epoch += 1`; the shard takes `total` lovelace,
+/// one freshly minted shard token and its datum. Claims open at
+/// `until_ms + window`.
+tx post_epoch(
+    /// The campaign UTxO.
+    campaign_ref: UtxoRef,
+    /// The Settings UTxO, read as a reference input.
+    settings_ref: UtxoRef,
+    /// 32 bytes: the Merkle sum root over the shard's leaves.
+    root: Bytes,
+    /// The sum the root commits to, in lovelace; at most the budget.
+    total: Int,
+    /// Number of leaf indices, 1..2048.
+    leaves: Int,
+    /// ceil(leaves / 8) zero bytes: the bitmap with no leaf claimed.
+    empty_bitmap: Bytes,
+    /// max(until_ms + window + vest_duration, claim_deadline) + recovery_grace,
+    /// from the campaign datum.
+    recovery_time: Int,
+    /// Slot of the validity upper bound.
+    until_slot: Int,
+    /// POSIX ms of the start of `until_slot`: the upper bound as the validator
+    /// reads it. `until_ms + window` must be earlier than the claim deadline.
+    until_ms: Int,
+) {
+    locals {
+        shard_token: concat(0x01, campaign_in.campaign.id),
+        claimable_at: until_ms + campaign_in.campaign.window,
+    }
+
+    reference settings {
+        ref: settings_ref,
+    }
+
+    input campaign_in {
+        from: Engine,
+        ref: campaign_ref,
+        datum_is: CampaignState,
+        redeemer: SpendAction::PostEpoch {
+            cont_ix: campaign_out,
+            shards: [
+                ShardSpec {
+                    root: root,
+                    total: total,
+                    leaves: leaves,
+                },
+            ],
+        },
+    }
+
+    input gas {
+        from: Operator,
+        min_amount: min_utxo(shard_out) + fees,
+    }
+
+    mint {
+        amount: AnyAsset(engine_hash, shard_token, 1),
+        redeemer: MintAction::MintShards {},
+    }
+
+    output campaign_out {
+        to: Engine,
+        amount: campaign_in - Ada(total),
+        datum: EngineDatum::Campaign {
+            campaign: CampaignDatum {
+                budget: campaign_in.campaign.budget - total,
+                next_epoch: campaign_in.campaign.next_epoch + 1,
+                ...campaign_in.campaign
+            },
+        },
+    }
+
+    // The shard follows the continuation directly, as the validator expects
+    // shard `i` at `cont_ix + 1 + i`. Its min-ada sits on top of the total as
+    // a deposit, which the operator provides.
+    output shard_out {
+        to: Engine,
+        amount: Ada(total) + min_utxo(shard_out) + AnyAsset(engine_hash, shard_token, 1),
+        datum: EngineDatum::Shard {
+            shard: ShardDatum {
+                campaign: campaign_in.campaign.id,
+                epoch: campaign_in.campaign.next_epoch,
+                shard: 0,
+                root: root,
+                total: total,
+                remaining: total,
+                leaves: leaves,
+                claimed: empty_bitmap,
+                claimable_at: claimable_at,
+                claim_deadline: campaign_in.campaign.claim_deadline,
+                owner: campaign_in.campaign.owner,
+                reward_policy: campaign_in.campaign.reward_policy,
+                reward_name: campaign_in.campaign.reward_name,
+                vest_start: claimable_at,
+                vest_end: claimable_at + campaign_in.campaign.vest_duration,
+                recovery_time: recovery_time,
+            },
+        },
+    }
+
+    output {
+        to: Operator,
+        amount: gas - min_utxo(shard_out) - fees,
+    }
+
+    validity {
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Operator,
+        min_amount: fees,
+    }
+
+    signers {
+        Operator,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: engine_script,
+    }
+}
+
+// -------------------------------------------------------------------- veto
+
+/// Veto a pending shard before its claims open: burn its shard token and
+/// return everything else it holds to the funder, tagged with the shard
+/// input. The funder authorizes.
+tx veto(
+    /// The shard UTxO.
+    shard_ref: UtxoRef,
+    /// `shard_ref` again, as the validator's `OutputReference`: the tag of the
+    /// refund.
+    shard_out_ref: OutputReference,
+    /// The campaign the shard belongs to: `campaign` in its datum.
+    campaign_id: Bytes,
+    /// Slot of the validity upper bound. It must start at or before the
+    /// shard's `claimable_at`.
+    until_slot: Int,
+) {
+    locals {
+        shard_token: concat(0x01, campaign_id),
+    }
+
+    input shard_in {
+        from: Engine,
+        ref: shard_ref,
+        redeemer: SpendAction::Veto {
+            out_ix: refund_out,
+        },
+    }
+
+    input gas {
+        from: Funder,
+        min_amount: fees,
+    }
+
+    burn {
+        amount: AnyAsset(engine_hash, shard_token, 1),
+        redeemer: MintAction::BurnTokens {},
+    }
+
+    output refund_out {
+        to: Funder,
+        amount: shard_in - AnyAsset(engine_hash, shard_token, 1),
+        datum: shard_out_ref,
+    }
+
+    output {
+        to: Funder,
+        amount: gas - fees,
+    }
+
+    validity {
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Funder,
+        min_amount: fees,
+    }
+
+    signers {
+        Funder,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: engine_script,
+    }
+}
+
+/// The same veto, authorized by the Settings guardian, which the validator
+/// reads from the Settings reference input. The refund still goes to the
+/// funder.
+tx veto_by_guardian(
+    /// The shard UTxO.
+    shard_ref: UtxoRef,
+    /// `shard_ref` again, as the validator's `OutputReference`: the tag of the
+    /// refund.
+    shard_out_ref: OutputReference,
+    /// The Settings UTxO, read as a reference input.
+    settings_ref: UtxoRef,
+    /// The campaign the shard belongs to: `campaign` in its datum.
+    campaign_id: Bytes,
+    /// Slot of the validity upper bound. It must start at or before the
+    /// shard's `claimable_at`.
+    until_slot: Int,
+) {
+    locals {
+        shard_token: concat(0x01, campaign_id),
+    }
+
+    reference settings {
+        ref: settings_ref,
+    }
+
+    input shard_in {
+        from: Engine,
+        ref: shard_ref,
+        redeemer: SpendAction::Veto {
+            out_ix: refund_out,
+        },
+    }
+
+    input gas {
+        from: Guardian,
+        min_amount: fees,
+    }
+
+    burn {
+        amount: AnyAsset(engine_hash, shard_token, 1),
+        redeemer: MintAction::BurnTokens {},
+    }
+
+    output refund_out {
+        to: Funder,
+        amount: shard_in - AnyAsset(engine_hash, shard_token, 1),
+        datum: shard_out_ref,
+    }
+
+    output {
+        to: Guardian,
+        amount: gas - fees,
+    }
+
+    validity {
+        until_slot: until_slot,
+    }
+
+    collateral {
+        from: Guardian,
+        min_amount: fees,
+    }
+
+    signers {
+        Guardian,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: engine_script,
+    }
+}
+
+// ------------------------------------------------------------------- claim
+
+/// Pay one leaf of a shard into linear vesting for its beneficiary. Anyone
+/// may submit it. The continuation reproduces the shard's datum except the
+/// leaf's bit and `remaining -= amount`, and keeps everything else the shard
+/// held.
+tx claim(
+    /// The shard UTxO.
+    shard_ref: UtxoRef,
+    /// The shard's inline datum as it stands on chain.
+    shard_datum: ShardDatum,
+    /// The leaf's index; its bit must still be clear.
+    index: Int,
+    /// The leaf's beneficiary.
+    beneficiary: Credential,
+    /// The leaf's amount, in lovelace.
+    amount: Int,
+    /// The leaf's Merkle sum proof against the shard's root, from the leaf
+    /// up; empty for a one-leaf shard.
+    proof: List<ProofStep>,
+    /// `claimed` of the shard's datum with bit `index` set: byte index / 8,
+    /// mask 0x80 >> (index % 8).
+    claimed_after: Bytes,
+    /// Lovelace the vesting output holds: `amount`, or the output's min-ada
+    /// when that is more. The relayer provides the difference.
+    vesting_lovelace: Int,
+    /// Slot of the validity lower bound, which the validator reads as "now".
+    /// It must start at or after the shard's `claimable_at`.
+    since_slot: Int,
+) {
+    input shard_in {
+        from: Engine,
+        ref: shard_ref,
+        redeemer: SpendAction::Claim {
+            cont_ix: shard_out,
+            claims: [
+                ClaimItem {
+                    index: index,
+                    beneficiary: beneficiary,
+                    amount: amount,
+                    proof: proof,
+                },
+            ],
+        },
+    }
+
+    input gas {
+        from: Relayer,
+        min_amount: Ada(vesting_lovelace - amount) + fees,
+    }
+
+    output shard_out {
+        to: Engine,
+        amount: shard_in - Ada(amount),
+        datum: EngineDatum::Shard {
+            shard: ShardDatum {
+                claimed: claimed_after,
+                remaining: shard_datum.remaining - amount,
+                ...shard_datum
+            },
+        },
+    }
+
+    // The vesting output follows the continuation directly, as the validator
+    // expects item `k` at `cont_ix + 1 + k`.
+    output vesting_out {
+        to: Vesting,
+        amount: Ada(vesting_lovelace),
+        datum: VestingDatum {
+            beneficiary: beneficiary,
+            locker: shard_datum.owner.payment_credential,
+            vesting: [
+                VestedAsset {
+                    policy: shard_datum.reward_policy,
+                    name: shard_datum.reward_name,
+                    total: amount,
+                },
+            ],
+            start_time: shard_datum.vest_start,
+            end_time: shard_datum.vest_end,
+            recovery_time: shard_datum.recovery_time,
+        },
+    }
+
+    output {
+        to: Relayer,
+        amount: gas - Ada(vesting_lovelace - amount) - fees,
+    }
+
+    validity {
+        since_slot: since_slot,
+    }
+
+    collateral {
+        from: Relayer,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: engine_script,
+    }
+}
+
+// ----------------------------------------------------------------- reclaim
+
+/// Return an expired shard's unclaimed funds to the funder after the claim
+/// deadline: burn its shard token and pay everything else it holds to the
+/// funder's address, tagged with the shard input. Anyone may submit it.
+tx reclaim(
+    /// The shard UTxO.
+    shard_ref: UtxoRef,
+    /// `shard_ref` again, as the validator's `OutputReference`: the tag of the
+    /// refund.
+    shard_out_ref: OutputReference,
+    /// The campaign the shard belongs to: `campaign` in its datum.
+    campaign_id: Bytes,
+    /// Slot of the validity lower bound. It must start at or after the
+    /// shard's `claim_deadline`.
+    since_slot: Int,
+) {
+    locals {
+        shard_token: concat(0x01, campaign_id),
+    }
+
+    input shard_in {
+        from: Engine,
+        ref: shard_ref,
+        redeemer: SpendAction::Reclaim {
+            out_ix: refund_out,
+        },
+    }
+
+    input gas {
+        from: Relayer,
+        min_amount: fees,
+    }
+
+    burn {
+        amount: AnyAsset(engine_hash, shard_token, 1),
+        redeemer: MintAction::BurnTokens {},
+    }
+
+    output refund_out {
+        to: Funder,
+        amount: shard_in - AnyAsset(engine_hash, shard_token, 1),
+        datum: shard_out_ref,
+    }
+
+    output {
+        to: Relayer,
+        amount: gas - fees,
+    }
+
+    validity {
+        since_slot: since_slot,
+    }
+
+    collateral {
+        from: Relayer,
+        min_amount: fees,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: engine_script,
+    }
+}
+
+// ------------------------------------------------------------------- close
+
+/// Close a campaign: burn its NFT and pay everything else it holds, the
+/// unallocated budget and its deposit, to the funder, tagged with the
+/// campaign input. Shards already posted are unaffected.
+tx close(
+    /// The campaign UTxO.
+    campaign_ref: UtxoRef,
+    /// `campaign_ref` again, as the validator's `OutputReference`: the tag of
+    /// the payout.
+    campaign_out_ref: OutputReference,
+) {
+    locals {
+        nft: concat(0x00, campaign_in.campaign.id),
+    }
+
+    input campaign_in {
+        from: Engine,
+        ref: campaign_ref,
+        datum_is: CampaignState,
+        redeemer: SpendAction::Close {
+            out_ix: payout_out,
+        },
+    }
+
+    input gas {
+        from: Funder,
+        min_amount: fees,
+    }
+
+    burn {
+        amount: AnyAsset(engine_hash, nft, 1),
+        redeemer: MintAction::BurnTokens {},
+    }
+
+    output payout_out {
+        to: Funder,
+        amount: campaign_in - AnyAsset(engine_hash, nft, 1),
+        datum: campaign_out_ref,
+    }
+
+    output {
+        to: Funder,
+        amount: gas - fees,
+    }
+
+    collateral {
+        from: Funder,
+        min_amount: fees,
+    }
+
+    signers {
+        Funder,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: engine_script,
+    }
+}
+
+// ============================================================
+// TEST KIT — devnet infrastructure only.
+//
+// Consumed exclusively by `tests/devnet.test.ts` to fund devnet
+// wallets and to launch the Settings instance the engine reads.
+// Never used by production builders. Safe to delete wholesale.
+//
+// The kit follows the one in ContractsLibrary's Tx3 references
+// (`offchain/tx3`, Apache-2.0): `devnet_pay` is theirs, and
+// `devnet_launch_settings` is modelled on their DAO reference's
+// `launch_settings`.
+// ============================================================
+
+/// Funds every devnet wallet.
+party Faucet;
+
+/// Owns the devnet's Settings instance: the key its `apply_auth` names.
+party Governor;
+
+/// The Settings script address (holds the settings NFT UTxO).
+party Settings;
+
+// `Option<ProtocolSettings>` — `Some` is constructor 0, `None` constructor 1.
+type OptionalProtocolSettings {
+    Some {
+        value: ProtocolSettings,
+    },
+    None,
+}
+
+// `Option<Int>` — `Some` is constructor 0, `None` constructor 1.
+type OptionalInt {
+    Some {
+        value: Int,
+    },
+    None,
+}
+
+// The ContractsLibrary Settings datum, with the engine's typed `current`.
+type SettingsDatum {
+    current: ProtocolSettings,
+    next: OptionalProtocolSettings,
+    next_apply: OptionalInt,
+}
+
+// Redeemer of the Settings mint handler.
+type SettingsMint {
+    Mint {
+        out_ix: Int,
+    },
+    Burn,
+}
+
+/// Pay `quantity` lovelace from the faucet to any runtime address.
+tx devnet_pay(destination: Address, quantity: Int) {
+    input source {
+        from: Faucet,
+        min_amount: Ada(quantity) + fees,
+    }
+
+    output {
+        to: destination,
+        amount: Ada(quantity),
+    }
+
+    output {
+        to: Faucet,
+        amount: source - Ada(quantity) - fees,
+    }
+}
+
+/// Launch a ContractsLibrary Settings instance (`settings_typed`) holding the
+/// engine's parameters: mint the settings NFT and create the UTxO the engine
+/// reads as a reference input.
+tx devnet_launch_settings(
+    /// The UTxO the settings validator was parameterized with as its seed.
+    seed: UtxoRef,
+    /// Hash of the parameterized settings validator: its NFT policy id.
+    settings_hash: Bytes,
+    /// The parameterized settings validator, as the single-CBOR flat script.
+    settings_script: Bytes,
+    /// The engine's parameters.
+    params: EngineParams,
+) {
+    input funding {
+        from: Governor,
+        ref: seed,
+        min_amount: Ada(5000000) + fees,
+    }
+
+    mint {
+        amount: AnyAsset(settings_hash, "settings", 1),
+        redeemer: SettingsMint::Mint {
+            out_ix: settings_out,
+        },
+    }
+
+    output settings_out {
+        to: Settings,
+        amount: AnyAsset(settings_hash, "settings", 1) + Ada(5000000),
+        datum: SettingsDatum {
+            current: ProtocolSettings {
+                params: params,
+            },
+            next: OptionalProtocolSettings::None {},
+            next_apply: OptionalInt::None {},
+        },
+    }
+
+    output {
+        to: Governor,
+        amount: funding - Ada(5000000) - fees,
+    }
+
+    collateral {
+        from: Governor,
+        min_amount: fees,
+    }
+
+    signers {
+        Governor,
+    }
+
+    cardano::plutus_witness {
+        version: 3,
+        script: settings_script,
+    }
+}

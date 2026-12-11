@@ -93,6 +93,10 @@ just test       # Aiken tests, unit tests, then an end-to-end run on a local dev
 just frontend   # the web app against preprod, on http://localhost:5173
 ```
 
+`build` and `test` also check the Tx3 templates and run them on a devnet when
+the Tx3 toolchain is installed (`just -f tx3/Justfile toolchain`); without it
+they say so and carry on.
+
 The web app reads preprod through public Koios with no setup. To use your own
 Blockfrost or Demeter key, copy `frontend/.env.example` to `frontend/.env` and
 fill it in. See [`frontend/README.md`](frontend/README.md).
@@ -124,6 +128,7 @@ just -f off-chain/Justfile report
 ├── on-chain/     Aiken: the engine validator, the Merkle sum tree, the bitmap
 ├── off-chain/    TypeScript: transaction builders, reward allocation, epoch files, CLI
 ├── frontend/     Vite + React: campaigns, claims, vesting, campaign creation
+├── tx3/          Tx3: the same transactions as templates, a second off-chain implementation
 ├── devnet/       Yaci DevKit: the local chain the end-to-end test runs on
 ├── blueprint/    the CIP-57 blueprint, written by the on-chain build
 └── spec/         the protocol specification
@@ -145,6 +150,10 @@ just -f off-chain/Justfile report
   implementation by a shared test vector), the data encodings and the reward
   split.
 - **Frontend:** datum decoding, proofs, bitmaps, epoch files and vesting maths.
+- **Tx3:** every template in [`tx3/main.tx3`](tx3/README.md) is resolved,
+  signed and submitted on a devnet, where the compiled validator accepts it;
+  altered ones (a short fee, an early claim, a stranger's veto) are refused.
+  The same transactions are then replayed through Aiken's simulator.
 - **End to end:** on a local devnet, a campaign is created, an epoch posted, one
   shard vetoed, a batch claimed, a vested reward partly withdrawn through the
   library's vesting contract, a double claim refused, and the rest reclaimed
@@ -226,7 +235,13 @@ Everything in this repository was written during the hackathon, except:
   (`contracts-library-aiken` v0.1.0 and `@contracts-library/meshjs` 0.2.0),
   the [Aiken standard library](https://github.com/aiken-lang/stdlib) v4.0.0,
   [MeshJS](https://meshjs.dev) 2.0.1, [Yaci DevKit](https://devkit.yaci.xyz),
-  Vite, React, Vitest and `@noble/hashes`.
+  the [Tx3](https://docs.txpipe.io/tx3) toolchain and SDK, the Aiken fuzz
+  library, Vite, React and Vitest.
+- **The Tx3 test harness.** `tx3/tests/devnet.ts` is adapted from
+  ContractsLibrary's Tx3 devnet harness, and the two test-kit templates at the
+  end of `tx3/main.tx3` follow the library's. Both are Apache-2.0 and marked
+  where they are used. The definition itself follows the conventions of the
+  library's Tx3 references.
 - **The frontend's look.** Its colours, type and layout conventions follow an
   earlier, unrelated project of the team's. The stylesheet here was written
   for this app, but the visual design is not new.

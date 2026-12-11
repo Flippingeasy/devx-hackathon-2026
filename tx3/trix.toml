@@ -1,0 +1,15 @@
+[protocol]
+name = "campaign-engine"
+scope = ""
+version = "0.1.0"
+description = "Sluice, an incentive campaign engine: fund a campaign, post epochs of Merkle sum roots, veto, claim into linear vesting, reclaim and close."
+main = "main.tx3"
+
+[ledger]
+family = "cardano"
+
+# The generated client lives outside `.tx3/`: that directory is trix's runtime
+# node state, which the devnet test wipes on every boot for a fresh chain.
+[[codegen]]
+plugin = "ts-client"
+output_dir = "codegen/ts-client"
