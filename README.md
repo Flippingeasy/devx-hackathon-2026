@@ -199,7 +199,9 @@ as it stood before the review fixes. It is superseded.
 
 ## Team
 
-- CSteenkamp
+**Flippingeasy**
+
+- Christiaan ([CSteenkamp](https://github.com/CSteenkamp))
 
 ## Pre-existing and open-source work
 
