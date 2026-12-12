@@ -5,6 +5,7 @@ import { type BuiltTx, MeshWallet, TxBuilder, YaciProvider } from "@meshsdk/core
 import { claimParts, vestingDatumToData } from "@contracts-library/meshjs";
 import { describe, expect, it } from "vitest";
 
+import { withDeadlines } from "./deadline.js";
 import { readShard } from "./engine/builders.js";
 import {
   addressFromBech32,
@@ -72,15 +73,23 @@ async function signAndSubmit(built: BuiltTx): Promise<string> {
   return built.txHash;
 }
 
-/** Poll `fn` until `ok(result)` or we run out of tries. */
-async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, tries = 60, ms = 1000): Promise<T> {
-  let last!: T;
-  for (let i = 0; i < tries; i++) {
-    last = await fn();
-    if (ok(last)) return last;
-    await wait(ms);
+/**
+ * Poll `fn` until `ok(result)`, for at most `timeoutMs`. A read that fails
+ * counts as "not yet"; if time runs out, the last failure is what is thrown.
+ */
+async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, timeoutMs = 90_000, everyMs = 1000): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    let failure: unknown = new Error("timed out waiting for the devnet to reach the expected state");
+    try {
+      const value = await fn();
+      if (ok(value)) return value;
+    } catch (err) {
+      failure = err;
+    }
+    if (Date.now() >= deadline) throw failure;
+    await wait(everyMs);
   }
-  throw new Error("timed out waiting for the devnet to reach the expected state");
 }
 
 /** A made-up key credential: beneficiaries only receive, they never sign here. */
@@ -88,7 +97,10 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
 
 (canRun ? describe : describe.skip)("Campaign engine on a Yaci devnet", () => {
   it("creates, posts, vetoes, claims once per leaf, withdraws vested funds, and reclaims after the deadline", async () => {
-    const provider = new YaciProvider(indexerUrl, adminUrl);
+    // Mesh sets no timeout on its requests, and a devnet under load now and
+    // then leaves one unanswered. With a deadline on each, a read is asked
+    // again and anything else fails at once, by name, instead of hanging.
+    const provider = withDeadlines(new YaciProvider(indexerUrl, adminUrl));
 
     // A fresh throwaway wallet funded from the faucet: it is the funder, the
     // operator, the guardian and the relayer. (Yaci's topup amount is in ADA.)
@@ -104,19 +116,23 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
     const address = await wallet.getChangeAddress();
     // One top-up at a time: the faucet can refuse one sent while the last is
     // still settling ("Topup failed"), so each is retried a few times, and the
-    // next waits until the address shows the UTxO this one made.
+    // next waits until the address shows the UTxO this one made. A top-up the
+    // faucet did not answer may have landed all the same, so the address is
+    // read before another is sent.
+    const utxoCount = async () => (await provider.fetchAddressUTxOs(address)).length;
     const topUp = async (ada: string) => {
-      const before = (await provider.fetchAddressUTxOs(address)).length;
+      const before = await poll(utxoCount, () => true);
       for (let attempt = 1; ; attempt++) {
         try {
           await provider.addressTopup(address, ada);
           break;
         } catch (err) {
+          if ((await utxoCount().catch(() => before)) > before) break;
           if (attempt >= 5) throw err;
           await wait(2000);
         }
       }
-      await poll(() => provider.fetchAddressUTxOs(address), (utxos) => utxos.length > before);
+      await poll(utxoCount, (count) => count > before);
     };
     await topUp("10"); // collateral
     await topUp("10000");

@@ -361,7 +361,13 @@ export async function waitUntil(provider: ChainProvider, time: number, timeoutMs
   const ms = time - Date.now();
   if (ms > 0) await wait(ms);
   const deadline = Date.now() + timeoutMs;
-  while ((await chainTime(provider)) < time) {
+  for (;;) {
+    try {
+      if ((await chainTime(provider)) >= time) return;
+    } catch (err) {
+      // A read that failed is asked again, until time runs out.
+      if (Date.now() > deadline) throw err;
+    }
     if (Date.now() > deadline) throw new Error("the chain did not advance in time");
     await wait(2000);
   }
