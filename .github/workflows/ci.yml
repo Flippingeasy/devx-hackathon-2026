@@ -86,6 +86,11 @@ jobs:
           REQUIRE_TX3: "1"
         run: just test
 
+      # The hosted copy of the web app: its proxy's tests, type checks, and a
+      # dry run of the deploy, which uploads nothing.
+      - name: Test the hosting component
+        run: just -f hosting/Justfile test
+
       - name: Keep the devnet log
         if: failure()
         uses: actions/upload-artifact@v4

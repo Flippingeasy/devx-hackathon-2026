@@ -103,12 +103,12 @@ export function guardProvider<T extends object>(provider: T, kind: ProviderKind,
   const proxy = new Proxy(provider, {
     get(target, property) {
       const value: unknown = Reflect.get(target, property, target);
-      if (typeof value !== "function") return value;
+      // Only the methods that reach the network are wrapped; anything else,
+      // such as the provider's HTTP client, which is callable, is left as it is.
+      if (typeof value !== "function" || typeof property !== "string" || !NETWORK_CALL.test(property)) return value;
       const known = wrappers.get(property);
       if (known?.original === value) return known.wrapper;
-      const network = typeof property === "string" && NETWORK_CALL.test(property);
       const wrapper = (...args: unknown[]) => {
-        if (!network) return value.apply(target, args);
         const pause = guard.pause;
         if (pause && Date.now() < pause.until) {
           return Promise.reject(new RateLimitError({ kind, until: pause.until }, providerName));

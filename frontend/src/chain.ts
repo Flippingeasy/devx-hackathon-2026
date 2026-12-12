@@ -1,9 +1,9 @@
-// The chain provider (Blockfrost, Koios or Demeter) and the chain's clock.
-// The app runs on preprod only.
+// The chain provider (Blockfrost, Koios, Demeter, or the hosting site's own
+// proxy) and the chain's clock. The app runs on preprod only.
 
 import { BlockfrostProvider, KoiosProvider } from "@meshsdk/core";
 
-import type { ConnectionSettings, ProviderKind } from "./config";
+import { CHAIN_PATH, type ConnectionSettings, type ProviderKind } from "./config";
 import { guardProvider } from "./rate-limit";
 
 export const NETWORK = "preprod" as const;
@@ -23,11 +23,23 @@ export class ConnectionError extends Error {
   }
 }
 
+/** Each provider's name, as it reads in a sentence: "Preprod via this site's proxy". */
 export const PROVIDER_NAMES: Record<ProviderKind, string> = {
   koios: "Koios",
   blockfrost: "Blockfrost",
   demeter: "Demeter",
+  hosted: "this site's proxy",
 };
+
+/** The name that starts a short title, such as "Proxy rate limit reached". */
+export function providerTitle(kind: ProviderKind): string {
+  return kind === "hosted" ? "Proxy" : PROVIDER_NAMES[kind];
+}
+
+/** The hosting site's own chain proxy: Blockfrost's API, with the key added on the server. */
+export function hostedUrl(origin: string): string {
+  return `${origin}${CHAIN_PATH}`;
+}
 
 /** Demeter's Blockfrost-compatible API on preprod; the key is part of the hostname. */
 export function demeterUrl(apiKey: string): string {
@@ -41,7 +53,7 @@ export function koiosUrl(origin: string): string {
 
 /** The provider the settings name, which stops asking for a while when it answers 429 (see rate-limit.ts). */
 export function createProvider(settings: ConnectionSettings): ChainProvider {
-  return guardProvider(newProvider(settings), settings.provider, PROVIDER_NAMES[settings.provider]);
+  return guardProvider(newProvider(settings), settings.provider, providerTitle(settings.provider));
 }
 
 function newProvider(settings: ConnectionSettings): ChainProvider {
@@ -71,6 +83,11 @@ function newProvider(settings: ConnectionSettings): ChainProvider {
     case "koios":
       // No token here: the proxy replaces the Authorization header.
       return new KoiosProvider(koiosUrl(window.location.origin));
+    case "hosted":
+      // No key here either: the site's proxy adds it. Given a URL, Mesh takes
+      // the network as mainnet, which only its ADA Handle lookups use; the
+      // app's transactions take preprod from NETWORK, as with Demeter's URL.
+      return new BlockfrostProvider(hostedUrl(window.location.origin));
   }
 }
 

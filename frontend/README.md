@@ -59,9 +59,10 @@ saved in your browser only.
 
 | Variable | Used for |
 |----------|----------|
-| `VITE_PROVIDER` | `koios`, `blockfrost` or `demeter`. Blank: Blockfrost when its project id is set, else Demeter when its key is set, else Koios. |
+| `VITE_PROVIDER` | `koios`, `blockfrost`, `demeter` or `hosted` (below). Blank: Blockfrost when its project id is set, else Demeter when its key is set, else Koios. |
 | `VITE_BLOCKFROST_PROJECT_ID` | A Blockfrost preprod project id. The browser calls Blockfrost directly. |
 | `VITE_DEMETER_API_KEY` | A Demeter preprod key for its Blockfrost-compatible API, `https://<key>.cardano-preprod.blockfrost-m1.demeter.run/api/v0`, called directly. |
+| `VITE_CHAIN_PATH` | With `VITE_PROVIDER=hosted`, where the site's proxy answers; `/chain` by default. |
 | `KOIOS_API_KEY` | Optional Koios bearer token. The dev server adds it to Koios requests; it never reaches the browser. |
 | `KOIOS_URL` | The Koios API to forward to; `https://preprod.koios.rest` by default. |
 | `DEV_ALLOWED_HOSTS` | More host names the dev server answers to (localhost and IP addresses always work). |
@@ -83,6 +84,22 @@ hour, before it tries again.
 
 `VITE_` values are built into the page, so anyone who can open the app can read
 them. Use preprod keys you are happy to expose that way.
+
+### Hosted, with the key on the server
+
+`VITE_PROVIDER=hosted` builds the app for a host that runs its own chain
+proxy: the app reads and submits through a Blockfrost-compatible API at
+`/chain` on its own origin (`VITE_CHAIN_PATH` to move it), and that proxy adds
+the provider key on the server, so the page holds none. The top bar then says
+"Preprod via this site's proxy". A hosted build takes no key from its build
+settings, and under **Change provider** it offers the proxy, Blockfrost and
+Demeter; a visitor's own key there is used directly, as in any build. Koios is
+not offered, since it is reached through the dev server.
+
+`hosting/` holds such a host: a Cloudflare Worker that serves this app and
+proxies `/chain/*` to Demeter. Build and run it with
+`just -f hosting/Justfile build` and `dev`, not with this folder's `dev`, which
+has no proxy at `/chain`; see `hosting/README.md`.
 
 ## Deployment
 

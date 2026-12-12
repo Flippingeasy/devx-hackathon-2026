@@ -1,8 +1,8 @@
 import { type FormEvent, useEffect, useState } from "react";
 
-import { PROVIDER_NAMES } from "./chain";
+import { PROVIDER_NAMES, providerTitle } from "./chain";
 import { Card, Notice } from "./components";
-import { type ConnectionSettings, PROVIDER_KINDS, type ProviderKind } from "./config";
+import { type ConnectionSettings, HOSTED, PROVIDER_KINDS, type ProviderKind } from "./config";
 import { formatClock, formatRelative, shortAddress } from "./format";
 import { useHashRoute, useNow } from "./hooks";
 import { CampaignsPage } from "./pages/CampaignsPage";
@@ -195,10 +195,16 @@ function ConnectionForm({ onDone }: { onDone: () => void }) {
               checked={draft.provider === kind}
               onChange={() => setDraft({ ...draft, provider: kind as ProviderKind })}
             />
-            {PROVIDER_NAMES[kind]}
+            {kind === "hosted" ? "This site's proxy" : PROVIDER_NAMES[kind]}
           </label>
         ))}
       </fieldset>
+      {draft.provider === "hosted" && (
+        <p className="muted small">
+          Nothing to enter: this site forwards the app's requests to a preprod provider and adds its own key on the
+          server. Choose Blockfrost or Demeter to use a key of your own instead.
+        </p>
+      )}
       {draft.provider === "koios" && (
         <p className="muted small">
           Koios needs no key. The dev server forwards requests to preprod Koios and adds KOIOS_API_KEY from .env when
@@ -244,7 +250,7 @@ function ConnectionForm({ onDone }: { onDone: () => void }) {
               onDone();
             }}
           >
-            Use the .env settings
+            {HOSTED ? "Use this site's proxy" : "Use the .env settings"}
           </button>
         )}
         <button type="button" className="link" onClick={onDone}>
@@ -258,17 +264,18 @@ function ConnectionForm({ onDone }: { onDone: () => void }) {
 /** What is wrong with the chain provider, if anything: a short title, and the whole story. */
 function useProviderProblem(): { title: string; detail: string } | null {
   const { connection, providerError, rateLimit, tipError } = useApp();
-  const name = PROVIDER_NAMES[connection.provider];
-  if (providerError) return { title: `${name} is not set up`, detail: providerError };
+  const kind = connection.provider;
+  const name = PROVIDER_NAMES[kind];
+  if (providerError) return { title: `${providerTitle(kind)} is not set up`, detail: providerError };
   if (rateLimit) {
     const waiting = `The app sends it nothing until ${formatClock(rateLimit.until)}, then tries once more, and waits longer each time the limit still holds.`;
-    return {
-      title: `${name} rate limit reached`,
-      detail:
-        connection.provider === "koios"
-          ? `Public Koios allows about 5,000 requests a day from one address, and has stopped answering this one for now. ${waiting} A Blockfrost or Demeter key in frontend/.env (or under Change provider), or a Koios token in KOIOS_API_KEY, avoids the limit.`
-          : `${name} has stopped answering this key for now. ${waiting} Another key avoids the wait.`,
-    };
+    const detail =
+      kind === "koios"
+        ? `Public Koios allows about 5,000 requests a day from one address, and has stopped answering this one for now. ${waiting} A Blockfrost or Demeter key in frontend/.env (or under Change provider), or a Koios token in KOIOS_API_KEY, avoids the limit.`
+        : kind === "hosted"
+          ? `This site's proxy limits how often each visitor may ask, and the provider behind it has limits of its own. ${waiting} A Blockfrost or Demeter key of your own, under Change provider, avoids the wait.`
+          : `${name} has stopped answering this key for now. ${waiting} Another key avoids the wait.`;
+    return { title: `${providerTitle(kind)} rate limit reached`, detail };
   }
   if (tipError) return { title: `Cannot reach ${name}`, detail: tipError };
   return null;

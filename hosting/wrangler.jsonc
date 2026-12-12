@@ -1,0 +1,44 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  // Sluice on Cloudflare Workers: the web app as static files, and a proxy at
+  // /chain/* that forwards the app's chain requests to Demeter's
+  // Blockfrost-compatible preprod API, adding the key from the Worker secret
+  // DEMETER_API_KEY. See README.md.
+  "name": "sluice",
+  "main": "src/index.ts",
+  // The newest date the workerd bundled with this Wrangler supports.
+  "compatibility_date": "2026-12-08",
+  "upload_source_maps": true,
+  // One public address, <name>.<subdomain>.workers.dev; no per-version preview addresses.
+  "workers_dev": true,
+  "preview_urls": false,
+  "assets": {
+    // The web app built for this host by `just build`.
+    "directory": "./site",
+    // The Worker runs first only for the proxy. Any other path is a file, or,
+    // when there is none, reaches the Worker, which answers 404.
+    "run_worker_first": ["/chain/*"],
+    "not_found_handling": "none"
+  },
+  "secrets": {
+    "required": ["DEMETER_API_KEY"]
+  },
+  "ratelimits": [
+    {
+      // Proxy requests per visitor (IP address) per minute, counted in each
+      // Cloudflare location. The app needs a few per page and more while
+      // claiming, so 120 leaves room for one person and stops a script.
+      "name": "CHAIN_LIMITER",
+      // Must be unique among the rate limiters in the Cloudflare account.
+      "namespace_id": "7319",
+      "simple": { "limit": 120, "period": 60 }
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "logs": { "enabled": true, "invocation_logs": true },
+    // Traces record each subrequest's URL, and the upstream host name holds
+    // the key, so they stay off.
+    "traces": { "enabled": false }
+  }
+}

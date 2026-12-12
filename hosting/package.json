@@ -1,0 +1,16 @@
+{
+  "name": "devx-hackathon-2026-hosting",
+  "version": "0.0.0",
+  "description": "Serves the web app from Cloudflare Workers, with a proxy that keeps the chain provider's key on the server",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2",
+    "wrangler": "^4.173.1"
+  }
+}

@@ -129,6 +129,7 @@ just -f off-chain/Justfile report
 ├── off-chain/    TypeScript: transaction builders, reward allocation, epoch files, CLI
 ├── frontend/     Vite + React: campaigns, claims, vesting, campaign creation
 ├── tx3/          Tx3: the same transactions as templates, a second off-chain implementation
+├── hosting/      Cloudflare Worker: serves the web app and relays its chain requests, key kept server-side
 ├── devnet/       Yaci DevKit: the local chain the end-to-end test runs on
 ├── blueprint/    the CIP-57 blueprint, written by the on-chain build
 └── spec/         the protocol specification

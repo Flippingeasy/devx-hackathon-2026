@@ -1,0 +1,38 @@
+# Hosting: serves the web app from Cloudflare Workers, with a proxy at /chain/*
+# that forwards the app's chain requests to Demeter's Blockfrost-compatible
+# preprod API and adds the key from the Worker secret DEMETER_API_KEY, so the
+# key never reaches the browser. Part of devx-hackathon-2026; see README.md.
+#
+# Not part of the root build or test: it builds the frontend a second time, in
+# hosted mode, into site/ (never ../frontend/dist).
+
+# Install Wrangler and the type checker when node_modules is missing or package.json changed.
+_install:
+    @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
+
+# Build the web app for this host into site/: it reads the chain through /chain and holds no key.
+build:
+    @just -f ../frontend/Justfile _install
+    @rm -rf site
+    @# Blank the key variables, so none in ../frontend/.env can reach the page.
+    cd ../frontend && VITE_PROVIDER=hosted VITE_CHAIN_PATH=/chain VITE_BLOCKFROST_PROJECT_ID= VITE_DEMETER_API_KEY= npm run --silent build -- --outDir ../hosting/site --emptyOutDir --logLevel warn
+    @if grep -rqE 'dmtr_[A-Za-z0-9]|preprod[A-Za-z0-9]{32}' site; then echo "site/ holds what looks like a provider key; removed it." >&2; rm -rf site; exit 1; fi
+
+# Unit tests, type checks, and a dry run of the deploy, which uploads nothing.
+test: _install build
+    @npx wrangler types >/dev/null
+    @npx tsc --noEmit -p tsconfig.json
+    @npx tsc --noEmit -p tsconfig.test.json
+    @node --test 'src/**/*.test.ts'
+    @npx wrangler deploy --dry-run --outdir .wrangler/dry-run
+
+# Serve the site and the proxy on port 8787 of every interface. The key goes in .dev.vars first (see README.md).
+dev: _install build
+    npx wrangler dev --ip 0.0.0.0 --port 8787
+
+# Upload the Worker and the site to Cloudflare: needs `npx wrangler login` once, and the secret (see README.md).
+deploy: _install build
+    npx wrangler deploy
+
+clean:
+    @rm -rf node_modules site .wrangler worker-configuration.d.ts

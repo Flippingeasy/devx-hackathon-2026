@@ -31,6 +31,8 @@ function scriptedProvider(outcomes: Array<"ok" | "429" | "500">) {
     describe(): string {
       return "a plain method";
     },
+    /** Like a provider's HTTP client: callable, with properties of its own. */
+    client: Object.assign(() => "called", { defaults: { baseURL: "https://example.invalid" } }),
   };
   return provider;
 }
@@ -119,6 +121,8 @@ describe("rate limits", () => {
     expect(provider.describe()).toBe("a plain method");
     expect(provider.network).toBe("preprod");
     expect(provider.fetchTip).toBe(provider.fetchTip);
+    expect(provider.client).toBe(raw.client);
+    expect(provider.client.defaults.baseURL).toBe("https://example.invalid");
   });
 
   it("does not let an answer to an older request end a newer pause", async () => {
