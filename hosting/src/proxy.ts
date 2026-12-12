@@ -1,16 +1,18 @@
 // The chain proxy: forwards the web app's requests under /chain/ to Demeter's
-// Blockfrost-compatible preprod API and adds the site's key, which is part of
-// Demeter's host name. The key is never sent to the browser, never written to a
-// log, and never echoed: error bodies from upstream have it blanked out.
+// Blockfrost-compatible preprod API and adds the site's key, in a header, so
+// no address ever holds it. The key is never sent to the browser, never
+// written to a log, and never echoed: error bodies from upstream have it
+// blanked out.
 
 import { route } from "./routes.ts";
 
-/** Demeter's Blockfrost-compatible API on preprod, for a key. */
-export function upstreamBase(key: string): string {
-  return `https://${key}.cardano-preprod.blockfrost-m1.demeter.run/api/v0/`;
-}
+/** Demeter's Blockfrost-compatible API on preprod. */
+export const UPSTREAM_BASE = "https://cardano-preprod.blockfrost-m1.demeter.run/api/v0/";
 
-/** A Demeter key is letters, digits, "_" and "-": nothing that could change the host. */
+/** The request header Demeter reads the key from. */
+export const KEY_HEADER = "dmtr-api-key";
+
+/** A Demeter key is letters, digits, "_" and "-": nothing that could break out of a header. */
 const KEY_SHAPE = /^[A-Za-z0-9_-]{1,200}$/;
 
 /** The part of the Workers rate limiting binding the proxy uses. */
@@ -96,8 +98,9 @@ export async function proxy(request: Request, options: ProxyOptions): Promise<Re
     }
   }
 
-  // Only what the API needs goes upstream: no cookies, no client credentials, no other headers.
-  const headers: Record<string, string> = { accept: "application/json" };
+  // Only what the API needs goes upstream: the site's key, and no cookies, no
+  // client credentials, no other headers of the visitor's.
+  const headers: Record<string, string> = { accept: "application/json", [KEY_HEADER]: key };
   let body: Uint8Array | undefined;
   if (decision.body) {
     const type = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
@@ -117,21 +120,21 @@ export async function proxy(request: Request, options: ProxyOptions): Promise<Re
 
   let answer: Response;
   try {
-    answer = await (options.fetch ?? fetch)(upstreamBase(key) + decision.path, {
+    answer = await (options.fetch ?? fetch)(UPSTREAM_BASE + decision.path, {
       method: request.method,
       headers,
       body,
       redirect: "manual",
     });
   } catch (error) {
-    // An error's message may name the URL, so only its type is logged.
+    // Only the error's type is logged: its message is not the proxy's to vouch for.
     log(JSON.stringify({ proxy: decision.name, status: 502, error: error instanceof Error ? error.name : "unknown" }));
     return plain(502, "The chain provider could not be reached.");
   }
 
   const ms = Date.now() - started;
   if (answer.status >= 300 && answer.status < 400) {
-    // A redirect would carry the upstream address, key and all.
+    // A redirect is never followed: the key must not travel to another address.
     log(JSON.stringify({ proxy: decision.name, status: 502, upstream: answer.status, ms }));
     return plain(502, "The chain provider answered with a redirect.");
   }

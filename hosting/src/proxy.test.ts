@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { type Limiter, proxy, type ProxyOptions, upstreamBase } from "./proxy.ts";
+import { KEY_HEADER, type Limiter, proxy, type ProxyOptions, UPSTREAM_BASE } from "./proxy.ts";
 import { MAX_TX_BYTES } from "./routes.ts";
 
 /** A made-up key for the tests. */
@@ -36,7 +36,7 @@ function submit(body: RequestInit["body"], type = "application/cbor"): Request {
 }
 
 describe("the chain proxy", () => {
-  it("forwards an allowed read with the key, and nothing of the visitor's", async () => {
+  it("forwards an allowed read with the key in a header, and nothing of the visitor's", async () => {
     const { calls, options, logs } = upstream(() => Response.json({ slot: 141_307_351 }));
     const request = new Request(`${SITE}/chain/blocks/latest`, {
       headers: { cookie: "session=1", authorization: "Bearer theirs", project_id: "theirs" },
@@ -47,8 +47,9 @@ describe("the chain proxy", () => {
     assert.deepEqual(await response.json(), { slot: 141_307_351 });
     assert.equal(response.headers.get("cache-control"), "no-store");
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, `${upstreamBase(KEY)}blocks/latest`);
-    assert.deepEqual(calls[0].init.headers, { accept: "application/json" });
+    assert.equal(calls[0].url, `${UPSTREAM_BASE}blocks/latest`);
+    assert.ok(!calls[0].url.includes(KEY));
+    assert.deepEqual(calls[0].init.headers, { accept: "application/json", [KEY_HEADER]: KEY });
     assert.equal(calls[0].init.redirect, "manual");
     assert.ok(logs.length === 1 && !logs[0].includes(KEY));
   });
@@ -81,9 +82,13 @@ describe("the chain proxy", () => {
     const fits = await proxy(submit(new Uint8Array(MAX_TX_BYTES)), options);
     assert.equal(fits.status, 200);
     assert.equal(calls.length, 1);
-    assert.equal(calls[0].url, `${upstreamBase(KEY)}tx/submit`);
+    assert.equal(calls[0].url, `${UPSTREAM_BASE}tx/submit`);
     assert.equal((calls[0].init.body as Uint8Array).byteLength, MAX_TX_BYTES);
-    assert.deepEqual(calls[0].init.headers, { accept: "application/json", "content-type": "application/cbor" });
+    assert.deepEqual(calls[0].init.headers, {
+      accept: "application/json",
+      [KEY_HEADER]: KEY,
+      "content-type": "application/cbor",
+    });
   });
 
   it("wants the media type each write takes", async () => {
@@ -94,7 +99,7 @@ describe("the chain proxy", () => {
 
   it("blanks the key out of upstream errors, and turns redirects into 502", async () => {
     const leaky = upstream(
-      () => new Response(`{"message":"no route to https://${KEY}.example/x"}`, { status: 400 }),
+      () => new Response(`{"message":"no project for ${KEY}"}`, { status: 400 }),
     );
     const failed = await proxy(new Request(`${SITE}/chain/txs/${TX}`), leaky.options);
     assert.equal(failed.status, 400);
@@ -102,20 +107,21 @@ describe("the chain proxy", () => {
     assert.ok(!text.includes(KEY) && text.includes("[redacted]"));
 
     const moved = upstream(
-      () => new Response(null, { status: 302, headers: { location: `${upstreamBase(KEY)}elsewhere` } }),
+      () => new Response(null, { status: 302, headers: { location: "https://elsewhere.example/api/v0/" } }),
     );
     const redirect = await proxy(new Request(`${SITE}/chain/txs/${TX}`), moved.options);
+    assert.equal(moved.calls.length, 1);
     assert.equal(redirect.status, 502);
     assert.equal(redirect.headers.get("location"), null);
     assert.ok(!(await redirect.text()).includes(KEY));
   });
 
-  it("keeps a failed fetch's message, which may hold the URL, out of the answer and the log", async () => {
+  it("keeps a failed fetch's message out of the answer and the log", async () => {
     const logs: string[] = [];
     const response = await proxy(new Request(`${SITE}/chain/blocks/latest`), {
       key: KEY,
       fetch: async () => {
-        throw new TypeError(`could not connect to ${upstreamBase(KEY)}`);
+        throw new TypeError(`could not send ${KEY_HEADER}: ${KEY}`);
       },
       log: (line) => logs.push(line),
     });
@@ -125,7 +131,7 @@ describe("the chain proxy", () => {
   });
 
   it("says when it has no usable key, without asking upstream", async () => {
-    for (const key of [undefined, "", "bad.host/name"]) {
+    for (const key of [undefined, "", "two\r\nlines", "bad.host/name"]) {
       const { calls, options } = upstream(() => Response.json({}));
       const response = await proxy(new Request(`${SITE}/chain/blocks/latest`), { ...options, key });
       assert.equal(response.status, 503, String(key));

@@ -2,8 +2,8 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   // Sluice on Cloudflare Workers: the web app as static files, and a proxy at
   // /chain/* that forwards the app's chain requests to Demeter's
-  // Blockfrost-compatible preprod API, adding the key from the Worker secret
-  // DEMETER_API_KEY. See README.md.
+  // Blockfrost-compatible preprod API, adding the key, as a header, from the
+  // Worker secret DEMETER_API_KEY. See README.md.
   "name": "sluice",
   "main": "src/index.ts",
   // The newest date the workerd bundled with this Wrangler supports.
@@ -37,8 +37,8 @@
   "observability": {
     "enabled": true,
     "logs": { "enabled": true, "invocation_logs": true },
-    // Traces record each subrequest's URL, and the upstream host name holds
-    // the key, so they stay off.
+    // Traces would record every request the Worker makes upstream; the proxy
+    // has no use for that, so they stay off.
     "traces": { "enabled": false }
   }
 }

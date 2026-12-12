@@ -30,9 +30,10 @@ test: _install build
 dev: _install build
     npx wrangler dev --ip 0.0.0.0 --port 8787
 
-# Upload the Worker and the site to Cloudflare: needs `npx wrangler login` once, and the secret (see README.md).
-deploy: _install build
-    npx wrangler deploy
+# Upload the Worker and the site to Cloudflare: needs `npx wrangler login` once, and the first time
+# `--secrets-file <file>` to bring the key along (see README.md). Arguments go to `wrangler deploy`.
+deploy *args: _install build
+    npx wrangler deploy {{args}}
 
 clean:
     @rm -rf node_modules site .wrangler worker-configuration.d.ts

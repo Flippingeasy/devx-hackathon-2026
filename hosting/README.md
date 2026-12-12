@@ -7,8 +7,9 @@ Serves the web app from Cloudflare Workers, as the Worker `sluice`:
   origin and holds no provider key.
 - **The proxy**, `/chain/*`: forwards the app's chain requests to Demeter's
   Blockfrost-compatible preprod API,
-  `https://<key>.cardano-preprod.blockfrost-m1.demeter.run/api/v0/<path>`,
-  adding the key from the Worker secret `DEMETER_API_KEY`.
+  `https://cardano-preprod.blockfrost-m1.demeter.run/api/v0/<path>`, adding
+  the key from the Worker secret `DEMETER_API_KEY` in the `dmtr-api-key`
+  header. No address holds the key.
 
 Visitors can still pick their own Blockfrost or Demeter key under **Change
 provider**; then their browser calls that provider directly.
@@ -19,7 +20,7 @@ provider**; then their browser calls that provider directly.
 just -f hosting/Justfile build    # build the site for this host into hosting/site/
 just -f hosting/Justfile test     # unit tests, type checks, and `wrangler deploy --dry-run`
 just -f hosting/Justfile dev      # serve the site and the proxy on http://localhost:8787
-just -f hosting/Justfile deploy   # upload to Cloudflare
+just -f hosting/Justfile deploy   # build, then upload to Cloudflare
 just -f hosting/Justfile clean
 ```
 
@@ -32,25 +33,30 @@ contains a Blockfrost or Demeter key.
 
 ```bash
 cd hosting
-npx wrangler login                                          # once
-just deploy                                                 # build, then upload the Worker and the site
-npx wrangler secret put DEMETER_API_KEY < demeter-key.txt   # a file holding the key alone
+npx wrangler login                              # once; on a remote machine, add --device
+just deploy --secrets-file ~/sluice-key.json    # the first time: the key comes with the deploy
+just deploy                                     # every time after
 ```
 
-The secret can only be set once the Worker exists, hence deploy first. Until
-it is set, `/chain/*` answers 503 and the app says it cannot reach the proxy.
-Setting it takes effect at once; it does not need another deploy.
+`wrangler.jsonc` declares `DEMETER_API_KEY` as a required secret, so Wrangler
+refuses a deploy to a Worker that does not have it. The first deploy therefore
+brings it along, from a file kept outside the repository that holds
+`{"DEMETER_API_KEY": "<key>"}`; delete the file afterwards. Later deploys keep
+the secret. To replace the key, `npx wrangler secret put DEMETER_API_KEY`
+takes effect at once, without another deploy.
+
+The address is `https://sluice.<name>.workers.dev`, where `<name>` is the
+account's workers.dev name. The site bakes in the deployment, the epoch files
+and the terms files, so publishing a new epoch needs another `just deploy`.
 
 ## Local run
 
 Put the key in `hosting/.dev.vars` (gitignored), as `DEMETER_API_KEY=<key>`,
 then `just -f hosting/Justfile dev` and open <http://localhost:8787>.
 
-Local runs keep their state in `hosting/.wrangler/` (gitignored), and that
-includes a local trace store, which records the proxy's requests upstream and
-so the key in their host name, whatever `wrangler.jsonc` says about traces.
-Delete `.dev.vars` and `.wrangler/` when you are done (`just clean` removes
-`.wrangler/`).
+Local runs keep their state in `hosting/.wrangler/` (gitignored); the key is
+not in it, since no address holds the key. Delete `.dev.vars` when you are
+done.
 
 ## What the proxy forwards
 
@@ -71,13 +77,14 @@ refused before it reaches Demeter.
   with no file outside `/chain/` is also 404: the app uses hash routes, so it
   needs no single-page fallback.
 - Only preprod addresses (`addr_test1…`) and lowercase hashes match.
-- Upstream gets the method, the path, `accept`, and for writes the body and
-  its `content-type`. No cookies, no client credentials, nothing else.
+- Upstream gets the method, the path, `accept`, the key, and for writes the
+  body and its `content-type`. No cookies, no client credentials, nothing else
+  of the visitor's.
 - Each visitor (IP address) may make 120 requests a minute, counted per
   Cloudflare location by the Workers rate limiting binding (`CHAIN_LIMITER`);
   beyond that the proxy answers 429. The count is approximate by design. Its
   `namespace_id` must be unique among the account's rate limiters.
-- The key appears in no response and no log: upstream redirects become 502,
-  error bodies have the key blanked out, and logs name only the route, the
-  status and the time taken. Workers traces stay off in `wrangler.jsonc`,
-  because they would record the upstream host name, which holds the key.
+- The key appears in no response, no log and no address: it travels in a
+  header, upstream redirects are not followed and become 502, error bodies
+  have the key blanked out, and logs name only the route, the status and the
+  time taken. Workers traces stay off in `wrangler.jsonc`.
