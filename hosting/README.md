@@ -1,6 +1,7 @@
 # Hosting
 
-Serves the web app from Cloudflare Workers, as the Worker `sluice`:
+Serves the web app from Cloudflare Workers, as the Worker `sluice`, at
+<https://sluice.flippingeasy.workers.dev>:
 
 - **The site**: the frontend built in hosted mode (`VITE_PROVIDER=hosted`),
   served as static files. It reads and submits through `/chain` on its own
@@ -80,10 +81,16 @@ refused before it reaches Demeter.
 - Upstream gets the method, the path, `accept`, the key, and for writes the
   body and its `content-type`. No cookies, no client credentials, nothing else
   of the visitor's.
-- Each visitor (IP address) may make 120 requests a minute, counted per
-  Cloudflare location by the Workers rate limiting binding (`CHAIN_LIMITER`);
-  beyond that the proxy answers 429. The count is approximate by design. Its
-  `namespace_id` must be unique among the account's rate limiters.
+- Each visitor (IP address) is held to about 120 requests a minute by the
+  Workers rate limiting binding (`CHAIN_LIMITER`); past that the proxy answers
+  429. The limit is approximate: Cloudflare keeps the counts per location, and
+  they catch up after a few seconds. Measured on the live site from one
+  address: of 400 requests sent in nine seconds, 316 got through before the
+  limit held, and it went on refusing afterwards; 300 spread over two minutes
+  all got through. So it stops a runaway script within seconds, and it is not
+  an exact ceiling on what the key can be used for. That would take a counter
+  in a Durable Object. The binding's `namespace_id` must be unique among the
+  account's rate limiters.
 - The key appears in no response, no log and no address: it travels in a
   header, upstream redirects are not followed and become 502, error bodies
   have the key blanked out, and logs name only the route, the status and the

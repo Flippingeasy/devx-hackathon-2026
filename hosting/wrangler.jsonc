@@ -27,7 +27,9 @@
     {
       // Proxy requests per visitor (IP address) per minute, counted in each
       // Cloudflare location. The app needs a few per page and more while
-      // claiming, so 120 leaves room for one person and stops a script.
+      // claiming, so 120 leaves room for one person. The count is approximate:
+      // it stops a runaway script within seconds and is no exact ceiling (see
+      // README.md).
       "name": "CHAIN_LIMITER",
       // Must be unique among the rate limiters in the Cloudflare account.
       "namespace_id": "7319",

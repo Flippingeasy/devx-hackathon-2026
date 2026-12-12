@@ -13,6 +13,7 @@ a guardian can veto it. After that, anyone can claim a reward with a short
 proof, and it is paid into ContractsLibrary linear vesting for its beneficiary.
 The engine takes its fee on chain when a budget is deposited.
 
+- <https://sluice.flippingeasy.workers.dev>: the web app, hosted, on preprod.
 - [`spec/campaign-engine.md`](spec/campaign-engine.md): the full specification.
 - [`PITCH.md`](PITCH.md): who pays, how it earns, and why now.
 
@@ -101,6 +102,11 @@ The web app reads preprod through public Koios with no setup. To use your own
 Blockfrost or Demeter key, copy `frontend/.env.example` to `frontend/.env` and
 fill it in. See [`frontend/README.md`](frontend/README.md).
 
+The hosted copy at <https://sluice.flippingeasy.workers.dev> is the same app,
+served by the Cloudflare Worker in [`hosting/`](hosting/README.md). The Worker
+also relays the app's chain requests to a provider and adds the key on the
+server, so the page holds none; it passes on only the requests the app makes.
+
 To run the operator's side yourself, copy `off-chain/.env.example` to
 `off-chain/.env.local`, add a funded preprod wallet's mnemonic, and use the
 recipes in `off-chain/Justfile`:
@@ -155,6 +161,9 @@ just -f off-chain/Justfile report
   signed and submitted on a devnet, where the compiled validator accepts it;
   altered ones (a short fee, an early claim, a stranger's veto) are refused.
   The same transactions are then replayed through Aiken's simulator.
+- **Hosting:** which requests the relay passes on and which it refuses, what
+  it sends upstream, and that the key reaches no response and no log
+  (`just -f hosting/Justfile test`, which also does a dry run of the deploy).
 - **End to end:** on a local devnet, a campaign is created, an epoch posted, one
   shard vetoed, a batch claimed, a vested reward partly withdrawn through the
   library's vesting contract, a double claim refused, and the rest reclaimed
@@ -197,6 +206,7 @@ rewards the holders of `DEMO-LP` in test ada, pro-rata to balance × time:
 | Post epoch 4 (100 test ada, five rewards) | `5c878cf4f544205e643f26ebb161e2608df69aaccb5832b6ac5c7f796231cb28` |
 | Claim a reward of epoch 4 in the web app, signed in a browser wallet | `92bba0cc37e87517972f11931fbfd88846d842058392607601223363239809ba` |
 | Withdraw from that vesting position in the web app, same wallet | `b4f8fe6476ca4e9f64b8de394c5674055937b1d794a9e2b79e638ff738ec5147` |
+| Claim a reward of epoch 3 from the command line, read and submitted through the hosted site's relay | `18950be77232a06d2842ddf1d60a7b010a2425c1114e1130dc3ac5de49010e7b` |
 
 **Short campaign** `1c5f1fa8edbc0901418f180553333a9d2b28316ab7765b14e89db96d`
 had a 30-minute claim deadline, so that its whole life could run in a day:
@@ -239,7 +249,7 @@ Everything in this repository was written during the hackathon, except:
   the [Aiken standard library](https://github.com/aiken-lang/stdlib) v4.0.0,
   [MeshJS](https://meshjs.dev) 2.0.1, [Yaci DevKit](https://devkit.yaci.xyz),
   the [Tx3](https://docs.txpipe.io/tx3) toolchain and SDK, the Aiken fuzz
-  library, Vite, React and Vitest.
+  library, Vite, React, Vitest, and Cloudflare's Wrangler for the hosted copy.
 - **The Tx3 test harness.** `tx3/tests/devnet.ts` is adapted from
   ContractsLibrary's Tx3 devnet harness, and the two test-kit templates at the
   end of `tx3/main.tx3` follow the library's. Both are Apache-2.0 and marked
