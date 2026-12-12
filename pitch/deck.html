@@ -216,7 +216,11 @@
   .s6 .note { margin: 26px 0 80px; }
 
   /* ---------- 7. tools ---------- */
-  .s7 .main { display: grid; grid-template-columns: 380px 1fr; grid-template-rows: 1fr auto; column-gap: 28px; row-gap: 26px; }
+  .s7 .main { display: grid; grid-template-columns: 380px 1fr; grid-template-rows: 1fr auto auto; column-gap: 28px; row-gap: 16px; }
+  .s7 .chips { gap: 7px; margin-top: 14px; }
+  .s7 .clib div { padding: 9px 0; }
+  .s7 .also { grid-column: 1 / -1; font-size: 23px; }
+  .s7 .also b { color: var(--accent); }
   .chips { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; margin-top: 20px; }
   .chip {
     font-size: 22px;
@@ -316,13 +320,15 @@
   }
   .s10 .note { grid-column: 1 / -1; margin-bottom: 80px; }
 
-  /* ---------- 11. not claimed ---------- */
+  /* ---------- 11. new, and not claimed ---------- */
+  .s11 .main { display: grid; grid-template-columns: 1.18fr 1fr; column-gap: 44px; align-content: start; }
+  .s11 h2 { margin: 0; padding-bottom: 8px; font-size: 22px; font-weight: 650; color: var(--muted); border-bottom: 2px solid var(--ink); }
   .nc { display: flex; flex-direction: column; }
-  .nc div { padding: 18px 0; border-top: 1px solid var(--rule); }
-  .nc div:last-child { border-bottom: 1px solid var(--rule); }
-  .nc .what { display: block; font-size: 30px; font-weight: 650; line-height: 1.25; }
-  .nc .ex { display: block; margin-top: 6px; font-size: 24px; color: var(--ink); }
-  .s11 .repo { margin-top: 30px; font-size: 23px; color: var(--muted); }
+  .nc div { padding: 8px 0; border-bottom: 1px solid var(--rule); }
+  .nc .what { display: block; font-size: 24px; font-weight: 650; line-height: 1.25; }
+  .nc .ex { display: block; margin-top: 2px; font-size: 21px; line-height: 1.3; color: var(--ink); }
+  .nc.new .what { color: var(--accent); }
+  .s11 .repo { grid-column: 1 / -1; margin-top: 14px; font-size: 22px; color: var(--muted); }
 
   /* ---------- on screen only ---------- */
   @media screen {
@@ -574,6 +580,7 @@
       <span class="cmd">just test</span>
       <span class="cmd">just frontend</span>
     </div>
+    <p class="also"><b>Tx3:</b> every engine transaction also exists as a template, submitted on a devnet in CI.</p>
   </div>
   <footer><span>Sluice · an incentive campaign engine for Cardano</span><span class="pg">7</span></footer>
 </section>
@@ -669,13 +676,25 @@
 
 <!-- 11. What we do not claim -->
 <section class="slide s11">
-  <h1>What we do not claim</h1>
+  <h1>What is new, and what we do not claim</h1>
   <div class="main">
-    <div class="nc">
-      <div><span class="what">That rewards are Sybil-proof.</span><span class="ex">They are neutral to wallet splitting, which is weaker.</span></div>
-      <div><span class="what">That the code is audited.</span></div>
-      <div><span class="what">That this is the first such engine.</span><span class="ex">The audit counted none, and our searches found none.</span></div>
-      <div><span class="what">Any revenue beyond the arithmetic shown.</span></div>
+    <div>
+      <h2>What is new here</h2>
+      <div class="nc new">
+        <div><span class="what">Every posted reward is funded.</span><span class="ex">Rewards are posted as Merkle sum roots, so a root cannot promise more than its shard holds.</span></div>
+        <div><span class="what">A bad epoch can be stopped before it pays.</span><span class="ex">On preprod, an epoch with two altered amounts was flagged by the watcher and vetoed.</span></div>
+        <div><span class="what">Wallet splitting earns nothing.</span><span class="ex">Rewards are strictly proportional, so a split position gains at most a millionth of an ada per wallet.</span></div>
+        <div><span class="what">No website can redirect a reward.</span><span class="ex">Anyone may submit a claim; the contract fixes who is paid, how much and on what schedule.</span></div>
+      </div>
+    </div>
+    <div>
+      <h2>What we do not claim</h2>
+      <div class="nc">
+        <div><span class="what">That one wallet is one person, or that rewards cannot be farmed with real capital.</span></div>
+        <div><span class="what">That the code is audited.</span></div>
+        <div><span class="what">That this is the first such engine.</span><span class="ex">The audit counted none, and our searches found none.</span></div>
+        <div><span class="what">Any revenue beyond the arithmetic shown.</span></div>
+      </div>
     </div>
     <p class="repo">github.com/Flippingeasy/devx-hackathon-2026<span style="padding:0 10px">·</span>sluice.flippingeasy.workers.dev<span style="padding:0 10px">·</span>live on preprod</p>
   </div>

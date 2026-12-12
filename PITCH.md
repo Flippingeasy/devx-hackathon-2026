@@ -14,10 +14,13 @@ A funder locks a reward budget. Each epoch, an operator computes rewards off-cha
 
 The design has these properties:
 - **Solvent by construction.** Every node of the reward tree commits to the sums beneath it, so a shard funded with its root's total can pay every valid claim. Each leaf pays once.
-- **Optimistic but safe.** A pending root can never pay out. Every shard carries its own root, which designs out the stale-root bug found in Merkl's 2025 audit.
+- **Optimistic but safe.** A pending root can never pay out. Every shard carries its own root, which designs out the stale-root bug found in Merkl's 2025 audit. On preprod, an epoch posted with two altered amounts was flagged by the watcher and vetoed before it could pay.
 - **Rules on chain.** Each campaign stores the hash of its published reward rules, so anyone with balance snapshots can recompute an epoch and hold the operator to them.
-- **Vesting by default.** Every reward vests, which turns the vesting period into an audit window against farming.
+- **Splitting earns nothing.** Rewards are strictly pro-rata to balance × time, so a position split across wallets changes its total by at most one of the reward asset's smallest units per wallet. A randomised test checks the bound.
+- **Claims need no trust.** Anyone may submit a claim, and the contract fixes the beneficiary, the amount and the vesting schedule, so no website, relay or dependency in between can send a reward elsewhere.
+- **Vesting by default.** Every reward is paid into linear vesting on the campaign's schedule, so rewards unlock over time.
 - **Pluggable roles.** The funder, operator and guardian are each a credential: a key, a ContractsLibrary smart wallet or a DAO.
+- **Two off-chain implementations.** Every engine transaction also exists as a Tx3 template, submitted on a devnet in CI.
 
 ## Who pays
 - **Incentive funders.** First, PRIME's operating group. Its performance fees are tied to verified, qualifying TVL growth, and the audit says no one can yet reconcile reward spend against that.
@@ -39,7 +42,7 @@ If all of PRIME's ₳27M for liquidity incentives ran through the engine over ei
 - **The urgency.** Cardano DeFi TVL is down about 41% since the audit's August cut, and rented liquidity leaves when subsidies end.
 
 ## What we do not claim
-- Sybil-proof or farming-proof rewards. The engine only guarantees that splitting a position does not raise its reward.
+- That one wallet is one person, or that rewards cannot be farmed with real capital. The reward rule needs no identity, because nothing in it depends on the number of wallets.
 - An audit. An independent review found seven issues, all now fixed and kept as regression tests, but that is not an audit, and ContractsLibrary itself is an unaudited preview.
 - That we are the first such engine. We say the audit counted none and our searches found none.
 - Any revenue forecast beyond the arithmetic above.

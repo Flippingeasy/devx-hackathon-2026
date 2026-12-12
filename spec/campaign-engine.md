@@ -389,8 +389,13 @@ falling below the minimum, and no claimant ever has to top up a shard.
 - **Refunds, payouts and fees carry a tag datum.** An owner or fee address
   that is a script must be able to spend an output whose datum is an output
   reference.
-- **Rewards are split-neutral, not Sybil-proof.** Pro-rata rewards make
-  splitting a position pointless, but they cannot tell one person from many.
+- **Splitting cannot pay, but identity is not checked.** A reward is
+  `floor(budget × weight ÷ total weight)` plus at most one unit of rounding
+  remainder, so a position split across `k` wallets changes its total by at
+  most `k` of the reward asset's smallest units, and raises it by at most
+  `k − 1`. The rule cannot tell one person from many, and nothing in it
+  depends on the number of wallets. Capital that comes only for the reward
+  still earns it.
 - **Not audited.** ContractsLibrary v0.x is itself a pre-release.
 
 ## Off-chain loop

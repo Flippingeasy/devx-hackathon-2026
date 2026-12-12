@@ -72,8 +72,8 @@ What the validator guarantees, each with tests:
 The limits are in the spec under
 [Limits and trust](spec/campaign-engine.md#limits-and-trust). In short: the
 operator is trusted to post correct roots, which is why the window and the veto
-exist; rewards are neutral to wallet splitting but not Sybil-proof; and nothing
-here has been audited.
+exist; splitting a position across wallets earns nothing, but the reward rule
+cannot tell one person from many; and nothing here has been audited.
 
 ## How it uses ContractsLibrary
 
@@ -156,8 +156,10 @@ just -f off-chain/Justfile report
 - **Off-chain:** every transaction is built and run against the compiled
   validator. Further tests cover the Merkle tree (checked against the Aiken
   implementation by a shared test vector), the data encodings and the reward
-  split.
-- **Frontend:** datum decoding, proofs, bitmaps, epoch files and vesting maths.
+  split, including a randomised check that splitting a position across wallets
+  moves its total by at most one unit per wallet.
+- **Frontend:** datum decoding, proofs, bitmaps, epoch files and vesting maths,
+  and that the recorded deployment is the script this build compiles to.
 - **Tx3:** every template in [`tx3/main.tx3`](tx3/README.md) is resolved,
   signed and submitted on a devnet, where the compiled validator accepts it;
   altered ones (a short fee, an early claim, a stranger's veto) are refused.
@@ -169,6 +171,31 @@ just -f off-chain/Justfile report
   shard vetoed, a batch claimed, a vested reward partly withdrawn through the
   library's vesting contract, a double claim refused, and the rest reclaimed
   after the deadline.
+
+## Supply chain
+
+A campaign's funds do not depend on the software between a claimant and the
+chain.
+
+- **No website can redirect a reward.** Anyone may submit a claim, and the
+  validator fixes the beneficiary, the amount and the vesting schedule of
+  every payout. The web app, the hosted relay and their dependencies hold no
+  wallet keys and have no say over a campaign's funds. A compromised page
+  could still ask a wallet to sign away the wallet's own funds; the wallet
+  shows every transaction before signing.
+- **The deployed validator is the one in this repository.** CI fails unless
+  the committed `blueprint/plutus.json` is what the sources compile to, and a
+  test fails unless the engine hash recorded in `frontend/src/deployment.json`
+  (the one [below](#preprod-deployment)) is that blueprint's script with the
+  recorded Settings. The web app builds no transaction when the two differ.
+- **Dependencies are pinned.** The four `package-lock.json` files lock every
+  npm package to a version and an integrity hash, all from the npm registry,
+  and `aiken.lock` locks the Aiken libraries to tagged releases. CI runs every
+  action at a fixed commit, and Aiken, Yaci DevKit and the Tx3 toolchain at
+  fixed versions.
+- **CI holds no secrets.** Its token is read-only. The hosted copy is deployed
+  by hand, and its provider key is a Worker secret that is in no file of this
+  repository.
 
 ## Preprod deployment
 
