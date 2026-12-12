@@ -31,8 +31,9 @@ campaign and epoch. The reward lists are published and bound to the chain by
 their roots, and anyone with balance snapshots can recompute an epoch under the
 campaign's terms.
 And the web app and the `report` command reconcile what each campaign funded,
-allocated and paid against the balances that earned it. What it does not do yet
-is prove on chain which deposits a campaign attracted; that is the next step.
+allocated and paid against the balances that earned it. Attribution here means
+tracing every reward to its campaign and epoch; showing which deposits a
+campaign brought in is the next step.
 
 ## How it works
 
@@ -207,6 +208,7 @@ rewards the holders of `DEMO-LP` in test ada, pro-rata to balance × time:
 | Claim a reward of epoch 4 in the web app, signed in a browser wallet | `92bba0cc37e87517972f11931fbfd88846d842058392607601223363239809ba` |
 | Withdraw from that vesting position in the web app, same wallet | `b4f8fe6476ca4e9f64b8de394c5674055937b1d794a9e2b79e638ff738ec5147` |
 | Claim a reward of epoch 3 from the command line, read and submitted through the hosted site's relay | `18950be77232a06d2842ddf1d60a7b010a2425c1114e1130dc3ac5de49010e7b` |
+| Withdraw again on the hosted site, signed in a browser wallet and submitted through its relay | `63077c8dcdb380fd6615ed46f7a3c193ae2e81dad6f34517d3a02ba1047284b7` |
 
 **Short campaign** `1c5f1fa8edbc0901418f180553333a9d2b28316ab7765b14e89db96d`
 had a 30-minute claim deadline, so that its whole life could run in a day:

@@ -28,8 +28,8 @@ The design has these properties:
 - **Later.** A premium for managed campaigns (we run the reward computation and the watcher), and revenue shares for distribution partners.
 - **Why a fee and not a subscription.** Products priced as a share of the flow they handle survived 2026; standalone tooling sold by subscription did not (Sablier and Tally).
 
-## When it covers its costs
-At a 2% fee and ADA at about $0.13, every $1,000 of monthly running cost needs about ₳390,000 of incentives routed through the engine each month.
+## What it could earn
+At a 2% fee, every ₳1M of campaign budgets routed through the engine earns ₳20,000, about $2,600 with ADA at about $0.13. Running costs are small: an indexer, a watcher and the transaction fees of posting epochs.
 
 If all of PRIME's ₳27M for liquidity incentives ran through the engine over eight months, it would earn roughly ₳51,000–₳101,000 a month, about $6,500–$13,000. That is an upper bound. It is a lean business that grows with Cardano DeFi, not a venture forecast.
 
