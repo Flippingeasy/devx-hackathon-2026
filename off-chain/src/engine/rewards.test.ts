@@ -144,6 +144,97 @@ describe("allocate", () => {
     expect(amountOf(split, B) - amountOf(whole, B) <= 2n).toBe(true);
   });
 
+  it("bounds what a split can move: at most one unit per wallet, for any positions", () => {
+    // Floors are superadditive: k pieces of a position floor to no more than
+    // the whole does, and to no less than that minus k - 1. The remainder then
+    // adds at most one unit to any position, and a position that took none
+    // whole ranks behind as many others in pieces. So k pieces together get
+    // at most k - 1 units more than the whole and at most k fewer, and nobody
+    // else's reward moves by more than its one remainder unit. The generator
+    // is seeded, so a failure names a round that can be run again.
+    type Position = { credential: typeof A; first: bigint; second: bigint };
+    let state = 0x9e3779b9;
+    const below = (n: number) => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      state >>>= 0;
+      return state % n;
+    };
+    const failures: string[] = [];
+    for (let round = 0; round < 500; round++) {
+      const k = 2 + below(7);
+      const mid = T0 + 1 + below(DAY - 1);
+      const others: Position[] = Array.from({ length: 1 + below(10) }, (_, i) => ({
+        credential: cred(100 + i),
+        first: BigInt(below(1_000_000)),
+        second: BigInt(1 + below(1_000_000)),
+      }));
+      const pieces: Position[] = Array.from({ length: k }, (_, i) => ({
+        credential: cred(200 + i),
+        first: BigInt(1 + below(500_000)),
+        second: BigInt(below(500_000)),
+      }));
+      const whole: Position = {
+        credential: A,
+        first: pieces.reduce((acc, p) => acc + p.first, 0n),
+        second: pieces.reduce((acc, p) => acc + p.second, 0n),
+      };
+      // Small budgets too, where the remainder is most of what is paid.
+      const budget = BigInt(1 + below(round % 5 === 0 ? 40 : 2_000_000_000));
+      const run = (positions: Position[]) =>
+        allocate({
+          budget,
+          start: T0,
+          end: T0 + DAY,
+          snapshots: [
+            { time: T0, balances: positions.map((p) => ({ credential: p.credential, balance: p.first })) },
+            { time: mid, balances: positions.map((p) => ({ credential: p.credential, balance: p.second })) },
+          ],
+        }).allocations;
+      const together = run([whole, ...others]);
+      const apart = run([...pieces, ...others]);
+      const amountOf = (list: typeof together, c: { hash: string }) =>
+        list.find((a) => a.beneficiary.hash === c.hash)?.amount ?? 0n;
+      const paid = (list: typeof together) => list.reduce((acc, a) => acc + a.amount, 0n);
+      const moved = pieces.reduce((acc, p) => acc + amountOf(apart, p.credential), 0n) - amountOf(together, A);
+      if (moved > BigInt(k - 1) || moved < -BigInt(k)) failures.push(`round ${round}: ${k} wallets moved ${moved}`);
+      for (const other of others) {
+        const shift = amountOf(apart, other.credential) - amountOf(together, other.credential);
+        if (shift > 1n || shift < -1n) failures.push(`round ${round}: a bystander moved ${shift}`);
+      }
+      if (paid(together) !== budget || paid(apart) !== budget) {
+        failures.push(`round ${round}: the budget is not paid out exactly`);
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  it("reaches that bound: five wallets can gain four units, and no more", () => {
+    // 1,515 over one position of 1,000 and ten of 1: the floors are 1,500 and
+    // ten times 1, and the five units left go to the five largest positions.
+    // Whole, the large position takes one of them. In five pieces of 200,
+    // each floors to exactly 300 and each takes one: four units more, of a
+    // reward asset's smallest unit, which is the most five wallets can gain.
+    const small = Array.from({ length: 10 }, (_, i) => ({ credential: cred(100 + i), balance: 1n }));
+    const run = (large: { credential: typeof A; balance: bigint }[]) =>
+      allocate({
+        budget: 1_515n,
+        start: T0,
+        end: T0 + DAY,
+        snapshots: [{ time: T0, balances: [...large, ...small] }],
+      }).allocations;
+    const amounts = (list: ReturnType<typeof run>, from: number, to: number) =>
+      list.filter((a) => a.beneficiary.hash >= cred(from).hash && a.beneficiary.hash <= cred(to).hash);
+    const total = (list: ReturnType<typeof run>) => list.reduce((acc, a) => acc + a.amount, 0n);
+    const whole = run([{ credential: A, balance: 1_000n }]);
+    const pieces = run(Array.from({ length: 5 }, (_, i) => ({ credential: cred(200 + i), balance: 200n })));
+    expect(total(amounts(whole, 1, 1))).toBe(1_501n);
+    expect(total(amounts(pieces, 200, 204))).toBe(1_505n);
+    expect(total(whole)).toBe(1_515n);
+    expect(total(pieces)).toBe(1_515n);
+  });
+
   it("groups addresses by payment credential and honours exclusions", () => {
     const { allocations } = allocate({
       budget: 90n,
