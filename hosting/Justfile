@@ -10,12 +10,14 @@
 _install:
     @if [ ! -d node_modules ] || [ package.json -nt node_modules ]; then npm install --no-fund --no-audit --loglevel=error; fi
 
-# Build the web app for this host into site/: it reads the chain through /chain and holds no key.
+# Build the web app for this host into site/, with its response headers: it reads the chain through /chain and holds no key.
 build:
     @just -f ../frontend/Justfile _install
     @rm -rf site
     @# Blank the key variables, so none in ../frontend/.env can reach the page.
     cd ../frontend && VITE_PROVIDER=hosted VITE_CHAIN_PATH=/chain VITE_BLOCKFROST_PROJECT_ID= VITE_DEMETER_API_KEY= npm run --silent build -- --outDir ../hosting/site --emptyOutDir --logLevel warn
+    @# Cloudflare applies site/_headers to every file it serves, and does not serve it.
+    @cp _headers site/_headers
     @if grep -rqE 'dmtr_[A-Za-z0-9]|preprod[A-Za-z0-9]{32}' site; then echo "site/ holds what looks like a provider key; removed it." >&2; rm -rf site; exit 1; fi
 
 # Unit tests, type checks, and a dry run of the deploy, which uploads nothing.

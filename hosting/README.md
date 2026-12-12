@@ -95,3 +95,33 @@ refused before it reaches Demeter.
   header, upstream redirects are not followed and become 502, error bodies
   have the key blanked out, and logs name only the route, the status and the
   time taken. Workers traces stay off in `wrangler.jsonc`.
+
+## Response headers
+
+Every static file is sent with the headers in [`_headers`](_headers); `build`
+copies that file into `site/`, where Cloudflare applies it and does not serve
+it.
+
+- **`Content-Security-Policy`.** Scripts and styles come from the site's own
+  origin only: no inline script, no `eval`, no other host.
+  `'wasm-unsafe-eval'` is there because two libraries in the bundle,
+  libsodium and blake2b-wasm, compile WebAssembly. Images are the site's own
+  or `data:` URLs (wallet icons). Requests may go to the site's own origin
+  and to any `https:` address, since a visitor can choose their own provider
+  and can load an epoch file by URL on the Claim page. Frames, plugins,
+  `<base>` and form submissions are refused, and the page cannot be framed.
+- `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
+  `Referrer-Policy: no-referrer`, `Strict-Transport-Security` for a year, and
+  a `Permissions-Policy` that turns off the camera, the microphone,
+  geolocation and payment requests.
+
+The responses the Worker writes itself, the proxy's answers and its 404,
+carry `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'`
+and `nosniff`: they are data, so nothing in one may run or be framed.
+
+Checked in Chrome with the Lace and Eternl extensions: both still inject
+their connector, every page loads with no violation, and an injected script,
+a script from another host, `eval`, a frame and a plain `http:` request are
+each refused. The policy is the page's own: a wallet extension runs outside
+it, code already in the bundle is not held back by it, and no header stops a
+page from asking a wallet to sign.

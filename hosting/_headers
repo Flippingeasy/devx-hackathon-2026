@@ -1,0 +1,11 @@
+# Response headers for the site's static files: see "Response headers" in
+# README.md. `just build` copies this file into site/, where Cloudflare reads
+# it: its rules go on every file served, and the file itself is not served.
+# The responses the Worker writes set their own, in src/proxy.ts.
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' https:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Strict-Transport-Security: max-age=31536000
+  Permissions-Policy: camera=(), geolocation=(), microphone=(), payment=()

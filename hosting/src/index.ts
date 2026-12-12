@@ -3,7 +3,7 @@
 // otherwise only for a path with no file, which is a 404: the app uses hash
 // routes, so it needs no single-page fallback.
 
-import { proxy } from "./proxy.ts";
+import { BASE_HEADERS, proxy } from "./proxy.ts";
 
 export default {
   async fetch(request, env): Promise<Response> {
@@ -13,7 +13,7 @@ export default {
     }
     return new Response("Not found.\n", {
       status: 404,
-      headers: { "content-type": "text/plain; charset=utf-8", "x-content-type-options": "nosniff" },
+      headers: { ...BASE_HEADERS, "content-type": "text/plain; charset=utf-8" },
     });
   },
 } satisfies ExportedHandler<Env>;

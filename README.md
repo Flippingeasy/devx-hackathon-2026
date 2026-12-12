@@ -165,7 +165,8 @@ just -f off-chain/Justfile report
   altered ones (a short fee, an early claim, a stranger's veto) are refused.
   The same transactions are then replayed through Aiken's simulator.
 - **Hosting:** which requests the relay passes on and which it refuses, what
-  it sends upstream, and that the key reaches no response and no log
+  it sends upstream, that the key reaches no response and no log, and the
+  response headers of the site and the relay
   (`just -f hosting/Justfile test`, which also does a dry run of the deploy).
 - **End to end:** on a local devnet, a campaign is created, an epoch posted, one
   shard vetoed, a batch claimed, a vested reward partly withdrawn through the
@@ -183,6 +184,12 @@ chain.
   wallet keys and have no say over a campaign's funds. A compromised page
   could still ask a wallet to sign away the wallet's own funds; the wallet
   shows every transaction before signing.
+- **The hosted page runs only its own scripts.** Its Content-Security-Policy
+  allows scripts and styles from its own origin alone, with no inline script
+  and no `eval`, and forbids framing
+  ([`hosting/`](hosting/README.md#response-headers)). So a script injected
+  into the page does not run, and none can be loaded from another host. Code
+  already in the bundle is not held back by it.
 - **A wrong epoch can be stopped, whatever posted it.** The operator's tool
   holds a signing key and decides the amounts, so it is where a bad dependency
   could do harm. An epoch it posts cannot pay more than its total, or anything
@@ -202,6 +209,13 @@ chain.
 - **CI holds no secrets.** Its token is read-only. The hosted copy is deployed
   by hand, and its provider key is a Worker secret that is in no file of this
   repository.
+- **What `npm audit` still lists**, on 12 December 2026. In `off-chain` and
+  `frontend`: `undici` 5 with the `@fastify/busboy` inside it, and the five
+  packages that lead to them. They come in through Mesh's UTxO RPC provider
+  (`@utxorpc/sdk`), which nothing here constructs, and no `undici` 5 release
+  is patched. In `frontend` and `tx3`: low-rated notes on `elliptic`, through
+  the browser polyfills and the Tx3 SDK, for which npm offers only a
+  downgrade of the package that brings it in. `hosting` has none.
 
 ## Preprod deployment
 

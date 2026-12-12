@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { KEY_HEADER, type Limiter, proxy, type ProxyOptions, UPSTREAM_BASE } from "./proxy.ts";
+import { BASE_HEADERS, KEY_HEADER, type Limiter, proxy, type ProxyOptions, UPSTREAM_BASE } from "./proxy.ts";
 import { MAX_TX_BYTES } from "./routes.ts";
 
 /** A made-up key for the tests. */
@@ -114,6 +114,34 @@ describe("the chain proxy", () => {
     assert.equal(redirect.status, 502);
     assert.equal(redirect.headers.get("location"), null);
     assert.ok(!(await redirect.text()).includes(KEY));
+  });
+
+  it("marks every answer as data: nothing in one may run, be sniffed, be framed or be stored", async () => {
+    // Whatever upstream says of itself, even that it is a page with a policy of its own.
+    const page = upstream(
+      () =>
+        new Response("<script>alert(1)</script>", {
+          status: 400,
+          headers: { "content-type": "text/html", "content-security-policy": "default-src *", "set-cookie": "a=1" },
+        }),
+    );
+    const answers = [
+      await proxy(new Request(`${SITE}/chain/blocks/latest`), upstream(() => Response.json({})).options),
+      await proxy(new Request(`${SITE}/chain/txs/${TX}`), page.options),
+      await proxy(new Request(`${SITE}/chain/accounts/stake_test1qq`), page.options),
+      await proxy(new Request(`${SITE}/chain/blocks/latest`), { ...page.options, key: undefined }),
+    ];
+    assert.deepEqual(
+      answers.map((answer) => answer.status),
+      [200, 400, 404, 503],
+    );
+    for (const answer of answers) {
+      for (const [name, value] of Object.entries(BASE_HEADERS)) {
+        assert.equal(answer.headers.get(name), value, `${answer.status}: ${name}`);
+      }
+      assert.equal(answer.headers.get("set-cookie"), null);
+    }
+    assert.equal(BASE_HEADERS["content-security-policy"], "default-src 'none'; frame-ancestors 'none'");
   });
 
   it("keeps a failed fetch's message out of the answer and the log", async () => {

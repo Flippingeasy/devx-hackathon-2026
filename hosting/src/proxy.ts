@@ -29,8 +29,14 @@ export type ProxyOptions = {
   log?: (line: string) => void;
 };
 
-const BASE_HEADERS = {
+/**
+ * On every response the Worker writes itself. They are data for the app's own
+ * requests, so if a browser is ever sent to one, nothing in it may run, load
+ * or be framed. The static files get their headers from ../_headers.
+ */
+export const BASE_HEADERS = {
   "cache-control": "no-store",
+  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
   "x-content-type-options": "nosniff",
 };
 
