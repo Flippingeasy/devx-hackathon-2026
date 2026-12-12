@@ -324,7 +324,7 @@ async function vetoUntil(shard: ShardDatum): Promise<number> {
 
 // The engine is compiled by the on-chain component. Without its blueprint
 // there is no validator to run the templates against.
-const suite = hasBundledBlueprint() ? describe.sequential : describe.skip;
+const suite = hasBundledBlueprint() ? describe : describe.skip;
 
 suite("the campaign engine's Tx3 templates on a devnet", () => {
   beforeAll(async () => {
