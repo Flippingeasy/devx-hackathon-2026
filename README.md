@@ -183,6 +183,12 @@ chain.
   wallet keys and have no say over a campaign's funds. A compromised page
   could still ask a wallet to sign away the wallet's own funds; the wallet
   shows every transaction before signing.
+- **A wrong epoch can be stopped, whatever posted it.** The operator's tool
+  holds a signing key and decides the amounts, so it is where a bad dependency
+  could do harm. An epoch it posts cannot pay more than its total, or anything
+  before its window closes. Until then `verify-epoch` recomputes it, and the
+  funder or the guardian can veto it, as with the altered epoch
+  [on preprod](#preprod-deployment). An epoch that nobody checks does pay.
 - **The deployed validator is the one in this repository.** CI fails unless
   the committed `blueprint/plutus.json` is what the sources compile to, and a
   test fails unless the engine hash recorded in `frontend/src/deployment.json`
