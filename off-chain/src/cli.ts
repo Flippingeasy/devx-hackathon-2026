@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { parseArgs } from "node:util";
 
 import { type BuiltTx, toMeshUtxo, TxBuilder } from "@meshsdk/core";
@@ -52,6 +53,7 @@ import {
 } from "./engine/snapshots.js";
 import { type Terms, termsFromJson, termsHash, termsToJson } from "./engine/terms.js";
 import { readVestingPosition, type VestingPosition } from "./engine/vesting.js";
+import { describeRound, epochFiles, keeperRound, pauseAfter } from "./keeper.js";
 import {
   type ChainProvider,
   createEngineFromEnv,
@@ -103,6 +105,11 @@ Engine:
   allocate <snapshots.json> [--budget N] [--out FILE] [--terms FILE]
   epoch-post <campaign> <allocations.json> [--ttl DUR] [--max-leaves N]
   claim <epoch-file> [--for ADDR|CRED] [--batch N]
+  keeper [epoch-file|folder]... [--every DUR] [--batch N] [--once] [--dry-run]
+                                           claim for every beneficiary as each window closes: a
+                                           round over the epoch files (default: all in epochs/)
+                                           every DUR (default 5m). --once: a single round.
+                                           --dry-run: a single round that only lists what is open
   veto <campaign> <epoch> [--shard I] [--as owner|guardian]
                                            every pending shard of the epoch, in one transaction
   reclaim <campaign> [--epoch N]           every expired shard, up to 16 per transaction
@@ -619,6 +626,81 @@ async function claimCommand(args: string[]): Promise<void> {
   console.log(paid === 0 ? "Nothing to claim right now." : `Done: ${paid} leaf(s) claimed.`);
 }
 
+/**
+ * Claim for everyone, round after round. Each round reads the epoch files
+ * again, so a new epoch needs no restart, and claims every leaf that is open.
+ * It prints each claim, and what is left whenever that changes.
+ */
+async function keeperCommand(args: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      every: { type: "string", default: "5m" },
+      batch: { type: "string", default: "16" },
+      once: { type: "boolean", default: false },
+      "dry-run": { type: "boolean", default: false },
+    },
+  });
+  const given = positionals.length > 0;
+  const paths = given ? positionals : [EPOCHS_DIR];
+  const every = parseDuration(values.every);
+  if (every < 1000) throw new Error("--every must be at least 1s");
+  const batch = parseIndex(values.batch, "--batch");
+  if (batch < 1) throw new Error("--batch must be at least 1");
+  const dryRun = values["dry-run"];
+  const once = values.once || dryRun;
+  const { engine, provider, address } = await connect();
+
+  const say = (text: string) => console.log(`${iso(Date.now())}  ${text}`);
+  say(
+    dryRun
+      ? `Dry run over ${paths.join(", ")}: nothing is submitted.`
+      : `Keeper over ${paths.join(", ")}: ${once ? "one round" : `a round every ${values.every}`}, ` +
+          `up to ${batch} leaf(s) per transaction, paid for by ${address}.`,
+  );
+  let last: string | undefined;
+  for (;;) {
+    let pause = every;
+    let failed = false;
+    try {
+      // Before the first epoch is posted there is no epochs/ folder yet.
+      const { files, problems } = epochFiles(given || existsSync(EPOCHS_DIR) ? paths : []);
+      const report = await keeperRound(files, {
+        engine,
+        submit: (built) => submit(built, provider, address, engine.engine.address),
+        batch,
+        dryRun,
+        onClaim: (c) => say(`${c.path}: claimed ${c.leaves} leaf(s) of shard ${c.shard} into vesting, tx ${c.txHash}`),
+      });
+      if (report.claims.length > 0) {
+        const leaves = report.claims.reduce((n, c) => n + c.leaves, 0);
+        say(`${leaves} leaf(s) claimed in ${report.claims.length} transaction(s).`);
+      }
+      const left = [
+        ...problems.map((p) => `${p.path}: not read: ${p.problem}`),
+        ...(files.length === 0 ? ["No epoch files yet."] : describeRound(report)),
+      ];
+      const lines = left.length > 0 ? left : ["Nothing to claim: every leaf in these files is paid."];
+      // Round after round the same lines would say nothing new.
+      if (lines.join("\n") !== last) lines.forEach(say);
+      last = lines.join("\n");
+      pause = pauseAfter(report, Date.now(), every);
+      failed = problems.length > 0 || report.files.some((f) => f.error !== undefined);
+    } catch (err) {
+      // The chain could not be read. The next round asks again.
+      failed = true;
+      last = undefined;
+      say(`Round failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    if (once) {
+      if (failed) process.exitCode = 1;
+      return;
+    }
+    await sleep(pause);
+  }
+}
+
 /** `items` in groups of at most `size`. */
 function chunks<T>(items: T[], size: number): T[][] {
   const groups: T[][] = [];
@@ -1053,6 +1135,8 @@ async function main(): Promise<void> {
       return epochPost(args);
     case "claim":
       return claimCommand(args);
+    case "keeper":
+      return keeperCommand(args);
     case "veto":
       return vetoCommand(args);
     case "reclaim":

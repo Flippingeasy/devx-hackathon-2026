@@ -47,6 +47,13 @@ campaign brought in is the next step.
 | Reclaim | Anyone | After the claim deadline, returns what was never claimed to the funder. |
 | Top up, close | Funder | Adds budget (and pays the fee on it), or closes the campaign and gets the unallocated budget back. |
 
+Rewards do not have to wait for their recipients. A claim needs no signature
+from its beneficiary and can pay only into that beneficiary's vesting UTxO, so
+anyone can submit it for them. The `keeper` command does: it watches the
+published epoch files and claims every leaf as its window closes, and
+recipients only withdraw. Whoever runs it pays the transaction fees, and the
+minimum ada of a vesting output whose reward does not cover it.
+
 What the validator guarantees, each with tests:
 
 - **Solvency.** Every node of a reward tree commits to the sums beneath it, so
@@ -125,6 +132,8 @@ just -f off-chain/Justfile epoch-post <campaign> allocations.json
 just -f off-chain/Justfile verify-epoch epochs/<campaign>/epoch-0.json --snapshots snapshots.json
 # After the challenge window:
 just -f off-chain/Justfile claim epochs/<campaign>/epoch-0.json
+# Or leave a keeper running: it claims for every recipient as each window closes.
+just -f off-chain/Justfile keeper
 just -f off-chain/Justfile withdraw
 just -f off-chain/Justfile report
 ```
@@ -133,7 +142,7 @@ just -f off-chain/Justfile report
 
 ```
 ├── on-chain/     Aiken: the engine validator, the Merkle sum tree, the bitmap
-├── off-chain/    TypeScript: transaction builders, reward allocation, epoch files, CLI
+├── off-chain/    TypeScript: transaction builders, reward allocation, epoch files, keeper, CLI
 ├── frontend/     Vite + React: campaigns, claims, vesting, campaign creation
 ├── tx3/          Tx3: the same transactions as templates, a second off-chain implementation
 ├── hosting/      Cloudflare Worker: serves the web app and relays its chain requests, key kept server-side
@@ -155,9 +164,9 @@ just -f off-chain/Justfile report
   regression test in the last section of `on-chain/validators/engine.ak`.
 - **Off-chain:** every transaction is built and run against the compiled
   validator. Further tests cover the Merkle tree (checked against the Aiken
-  implementation by a shared test vector), the data encodings and the reward
-  split, including a randomised check that splitting a position across wallets
-  moves its total by at most one unit per wallet.
+  implementation by a shared test vector), the data encodings, the keeper's
+  rounds and the reward split, including a randomised check that splitting a
+  position across wallets moves its total by at most one unit per wallet.
 - **Frontend:** datum decoding, proofs, bitmaps, epoch files and vesting maths,
   and that the recorded deployment is the script this build compiles to.
 - **Tx3:** every template in [`tx3/main.tx3`](tx3/README.md) is resolved,
@@ -168,10 +177,11 @@ just -f off-chain/Justfile report
   it sends upstream, that the key reaches no response and no log, and the
   response headers of the site and the relay
   (`just -f hosting/Justfile test`, which also does a dry run of the deploy).
-- **End to end:** on a local devnet, a campaign is created, an epoch posted, one
-  shard vetoed, a batch claimed, a vested reward partly withdrawn through the
-  library's vesting contract, a double claim refused, and the rest reclaimed
-  after the deadline.
+- **End to end:** on a local devnet, a campaign is created, an epoch posted, two
+  of its shards vetoed, a batch claimed, a vested reward partly withdrawn
+  through the library's vesting contract, a double claim refused, a second
+  epoch paid out in full by the keeper, and the rest reclaimed after the
+  deadline.
 
 ## Supply chain
 

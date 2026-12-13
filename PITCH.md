@@ -17,7 +17,7 @@ The design has these properties:
 - **Optimistic but safe.** A pending root can never pay out. Every shard carries its own root, which designs out the stale-root bug found in Merkl's 2025 audit. On preprod, an epoch posted with two altered amounts was flagged by the watcher and vetoed before it could pay.
 - **Rules on chain.** Each campaign stores the hash of its published reward rules, so anyone with balance snapshots can recompute an epoch and hold the operator to them.
 - **Splitting earns nothing.** Rewards are strictly pro-rata to balance × time, so a position split across wallets changes its total by at most one of the reward asset's smallest units per wallet. A randomised test checks the bound.
-- **Claims need no trust.** Anyone may submit a claim, and the contract fixes the beneficiary, the amount and the vesting schedule, so no website, relay or dependency in between can send a reward elsewhere.
+- **Claims need no trust.** Anyone may submit a claim, and the contract fixes the beneficiary, the amount and the vesting schedule, so no website, relay or dependency in between can send a reward elsewhere. A keeper uses this to pay every recipient as each window closes, so recipients only withdraw.
 - **Vesting by default.** Every reward is paid into linear vesting on the campaign's schedule, so rewards unlock over time.
 - **Pluggable roles.** The funder, operator and guardian are each a credential: a key, a ContractsLibrary smart wallet or a DAO.
 - **Two off-chain implementations.** Every engine transaction also exists as a Tx3 template, submitted on a devnet in CI.

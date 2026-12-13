@@ -19,10 +19,11 @@ import {
   toCbor,
 } from "./engine/data.js";
 import { CampaignEngine } from "./engine/engine.js";
-import { buildEpoch } from "./engine/rewards.js";
+import { buildEpoch, claimItem } from "./engine/rewards.js";
 import { hasBundledBlueprint } from "./engine/script.js";
 import { termsHash, termsToJson } from "./engine/terms.js";
 import { readVestingPosition } from "./engine/vesting.js";
+import { keeperRound } from "./keeper.js";
 import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
 import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
 
@@ -31,9 +32,9 @@ import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
 // campaign, post an epoch of three shards with a short window, veto two of
 // them in one transaction, claim a batch from the third, withdraw part of a
 // vesting reward through the library's vesting contract, fail to claim a leaf
-// twice, reclaim what is left after the deadline, and close the campaign. It
-// is gated so it runs ONLY when a devnet is available and the on-chain
-// blueprint has been built:
+// twice, let the keeper pay out a second epoch in full, reclaim what is left
+// after the deadline, and close the campaign. It is gated so it runs ONLY
+// when a devnet is available and the on-chain blueprint has been built:
 //
 //   • INDEXER_URL — written to ../.env by `just -f devnet/Justfile dev`, or
 //     exported by the devnet component's ephemeral `just test`.
@@ -96,7 +97,7 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, timeoutMs = 
 const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.repeat(28) });
 
 (canRun ? describe : describe.skip)("Campaign engine on a Yaci devnet", () => {
-  it("creates, posts, vetoes, claims once per leaf, withdraws vested funds, and reclaims after the deadline", async () => {
+  it("creates, posts, vetoes, claims once per leaf, withdraws, keeps a second epoch paid, and reclaims", async () => {
     // Mesh sets no timeout on its requests, and a devnet under load now and
     // then leaves one unanswered. With a deadline on each, a read is asked
     // again and anything else fails at once, by name, instead of hanging.
@@ -243,6 +244,50 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
       [shard1!, shard2!].map((s) => ({ txHash: s.utxo.txHash, outputIndex: s.utxo.outputIndex })),
     );
 
+    // Post epoch 1 for the keeper: three rewards over two shards (2 + 1
+    // leaves). A round inside the window claims nothing, and says when each
+    // shard opens.
+    const epoch1 = buildEpoch({
+      campaign: id,
+      epoch: 1,
+      maxLeaves: 2,
+      allocations: ["1a", "2b", "3c"].map((byte, i) => ({
+        beneficiary: beneficiary(byte),
+        amount: BigInt((i + 2) * 1_000_000),
+      })),
+    });
+    const posted1 = await engine.postEpoch(id, epoch1, { ttlMs: 30_000 });
+    const post1Tx = await signAndSubmit(posted1.built);
+    await waitForTx(provider, post1Tx, address);
+    await waitForTx(provider, post1Tx, engine.engine.address);
+    const pending = await engine.shards(id, 1);
+    expect(pending.map((s) => s.datum.root)).toEqual(epoch1.shards.map((s) => s.root));
+    const keeperFiles = [{ path: "epoch-1.json", epoch: epoch1 }];
+    const keeper = {
+      engine,
+      // One leaf per transaction, so shard 0 is claimed from twice in a row.
+      batch: 1,
+      submit: async (built: BuiltTx) => {
+        const txHash = await signAndSubmit(built);
+        await waitForTx(provider, txHash, address);
+        await waitForTx(provider, txHash, engine.engine.address);
+        return txHash;
+      },
+    };
+    const settled = { path: "epoch-1.json", open: [], waiting: [], mismatched: [], absent: [] };
+    expect(await keeperRound(keeperFiles, keeper)).toEqual({
+      claims: [],
+      files: [
+        {
+          ...settled,
+          waiting: [
+            { shard: 0, claimableAt: posted1.claimableAt, leaves: 2 },
+            { shard: 1, claimableAt: posted1.claimableAt, leaves: 1 },
+          ],
+        },
+      ],
+    });
+
     // Once claims open, claim a batch of two leaves of shard 0.
     await waitUntil(provider, posted.claimableAt);
     const [open] = await engine.claimable(epoch);
@@ -304,6 +349,35 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
 
     // After the deadline anyone may return what is left to the funder.
     await expect(engine.reclaim(after!)).rejects.toThrow(/deadline/);
+
+    // Meanwhile epoch 1 has opened. One keeper round pays every leaf of both
+    // its shards, each into a vesting output for its own beneficiary, and
+    // asks nothing of them; a second round finds nothing left to do.
+    await waitUntil(provider, posted1.claimableAt);
+    const round = await keeperRound(keeperFiles, keeper);
+    expect(round.claims.map((c) => [c.epoch, c.shard, c.leaves])).toEqual([
+      [1, 0, 1],
+      [1, 0, 1],
+      [1, 1, 1],
+    ]);
+    expect(round.files).toEqual([settled]);
+    const kept: unknown[] = [];
+    for (const { txHash } of round.claims) {
+      const outputs = (await provider.fetchUTxOs(txHash)).filter((u) => u.output.address === vestingAddress);
+      expect(outputs).toHaveLength(1);
+      kept.push(fromCbor(outputs[0]!.output.plutusData!));
+    }
+    expect(kept).toEqual(
+      epoch1.shards.flatMap((shard, i) =>
+        shard.leaves.map((leaf) => fromCbor(toCbor(claimVestingDatumToData(pending[i]!.datum, claimItem(leaf))))),
+      ),
+    );
+    expect((await engine.shards(id, 1)).map((s) => [s.datum.remaining, s.datum.claimed])).toEqual([
+      [0n, "c0"],
+      [0n, "80"],
+    ]);
+    expect(await keeperRound(keeperFiles, keeper)).toEqual({ claims: [], files: [settled] });
+
     await waitUntil(provider, claimDeadline);
     const reclaimed = await engine.reclaim(after!);
     const reclaimTx = await signAndSubmit(reclaimed);

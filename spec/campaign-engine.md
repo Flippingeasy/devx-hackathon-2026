@@ -405,4 +405,5 @@ falling below the minimum, and no claimant ever has to top up a shard.
 3. **Build:** build the sum trees, one per shard of up to 2,048 leaves, and post the roots.
 4. **Publish:** publish the leaf files (allocations, proofs and roots).
 5. **Watch:** a watcher recomputes every root from the published file, recomputes the split from snapshots under the terms, and vetoes any mismatch inside the window.
-6. **Reconcile:** for each campaign, report spend against qualifying balance-days.
+6. **Pay:** a keeper reads the published files and, as each window closes, claims every leaf for its beneficiary, so recipients only withdraw. A claim needs no one's signature, so anyone holding the files can run one.
+7. **Reconcile:** for each campaign, report spend against qualifying balance-days.

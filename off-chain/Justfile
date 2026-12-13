@@ -94,6 +94,13 @@ epoch-post campaign allocations *args: _install
 claim epoch *args: _install
     npx tsx src/cli.ts claim {{epoch}} {{args}}
 
+# Keep every reward paid: round after round, claim each unclaimed leaf of the
+# epoch files given (default: all under epochs/) into vesting, as its window
+# closes. Options: --every DUR (default 5m) --batch N (default 16) --once (a
+# single round) --dry-run (a single round that only lists what is open).
+keeper *args: _install
+    npx tsx src/cli.ts keeper {{args}}
+
 # Veto the pending shards of an epoch, all in one transaction, each refunded
 # in full to the funder. Options: --shard I (only that one) --as owner|guardian.
 veto campaign epoch *args: _install
