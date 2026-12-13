@@ -95,9 +95,11 @@ claim epoch *args: _install
     npx tsx src/cli.ts claim {{epoch}} {{args}}
 
 # Keep every reward paid: round after round, claim each unclaimed leaf of the
-# epoch files given (default: all under epochs/) into vesting, as its window
-# closes. Options: --every DUR (default 5m) --batch N (default 16) --once (a
-# single round) --dry-run (a single round that only lists what is open).
+# epoch files given (default: all under epochs/) into vesting once its window
+# has closed. Options: --every DUR (the pause between rounds, default 5m; a
+# round starts sooner when a window closes) --batch N (default 16) --once (a
+# single round) --dry-run (a single round that claims nothing and says where
+# each file stands).
 keeper *args: _install
     npx tsx src/cli.ts keeper {{args}}
 

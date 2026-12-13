@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -65,7 +65,7 @@ function onChain(epoch: Epoch, shard: number, change: Partial<ShardUtxo["datum"]
 }
 
 const indices = (claims: ShardClaims[]) => claims.map((c) => c.items.map((i) => i.index));
-const settled = (path: string) => ({ path, open: [], waiting: [], mismatched: [], absent: [] });
+const settled = (path: string) => ({ path, open: [], waiting: [], mismatched: [], absent: [], errors: [] });
 
 describe("epochWork", () => {
   const epoch = epochOf(5, { maxLeaves: 3 }); // shards of 3 and 2 leaves
@@ -122,13 +122,34 @@ function chainOf(shards: ShardUtxo[]) {
     now: OPENS,
     reads: 0,
     submitted: [] as number[][],
-    refuse: (_campaign: string): boolean => false,
+    /** Claims the node turns away. */
+    refuse: (_shard: ShardUtxo["datum"]): boolean => false,
+    /** Campaigns whose shards cannot be read. */
+    unreadable: (_campaign: string): boolean => false,
     frozen: false,
   };
+  let spends = 0;
+  /** Pay `indices` of a shard, as any claim would: it becomes a new UTxO. */
+  const pay = (at: number, indices: number[]) => {
+    const current = state.shards[at]!;
+    let claimed = current.datum.claimed;
+    for (const index of indices) {
+      if (isClaimed(claimed, index)) throw new Error(`leaf ${index} is already claimed`);
+      claimed = setClaimed(claimed, index);
+    }
+    if (state.frozen) return;
+    const txHash = (++spends).toString(16).padStart(64, "0");
+    state.shards[at] = { utxo: { ...current.utxo, txHash }, datum: { ...current.datum, claimed } } as ShardUtxo;
+  };
+  const find = (d: Pick<ShardUtxo["datum"], "campaign" | "epoch" | "shard">) =>
+    state.shards.findIndex(
+      (s) => s.datum.campaign === d.campaign && s.datum.epoch === d.epoch && s.datum.shard === d.shard,
+    );
   const engine: KeeperEngine = {
     now: async () => state.now,
     shards: async (campaign) => {
       state.reads += 1;
+      if (state.unreadable(campaign)) throw new Error("the indexer did not answer");
       return state.shards.filter((s) => s.datum.campaign === campaign);
     },
     // A built claim, reduced to what it claims.
@@ -137,31 +158,23 @@ function chainOf(shards: ShardUtxo[]) {
   const submit = async (built: BuiltTx): Promise<string> => {
     const { claims } = built as unknown as { claims: ShardClaims[] };
     for (const { shard, items } of claims) {
-      if (state.refuse(shard.datum.campaign)) throw new Error("the node refused it");
-      const at = state.shards.findIndex(
-        (s) =>
-          s.datum.campaign === shard.datum.campaign &&
-          s.datum.epoch === shard.datum.epoch &&
-          s.datum.shard === shard.datum.shard,
+      if (state.refuse(shard.datum)) throw new Error("the node refused it");
+      const at = find(shard.datum);
+      if (at < 0 || state.shards[at]!.utxo.txHash !== shard.utxo.txHash) throw new Error("input already spent");
+      pay(
+        at,
+        items.map((i) => i.index),
       );
-      const current = state.shards[at];
-      if (current === undefined || current.utxo.txHash !== shard.utxo.txHash) throw new Error("input already spent");
-      let claimed = current.datum.claimed;
-      for (const item of items) {
-        if (isClaimed(claimed, item.index)) throw new Error(`leaf ${item.index} is already claimed`);
-        claimed = setClaimed(claimed, item.index);
-      }
       state.submitted.push(items.map((i) => i.index));
-      if (!state.frozen) {
-        const txHash = state.submitted.length.toString(16).padStart(64, "0");
-        state.shards[at] = { utxo: { ...current.utxo, txHash }, datum: { ...current.datum, claimed } } as ShardUtxo;
-      }
     }
     return `tx-${state.submitted.length}`;
   };
+  /** Someone else claims `indices` of a shard, outside the keeper. */
+  const rival = (epoch: Epoch, shard: number, indices: number[]) =>
+    pay(find({ campaign: epoch.campaign, epoch: epoch.epoch, shard }), indices);
   const unpaid = () =>
     state.shards.reduce((n, s) => n + s.datum.leaves - countClaimed(s.datum.claimed, s.datum.leaves), 0);
-  return { state, engine, submit, unpaid };
+  return { state, engine, submit, unpaid, rival };
 }
 
 describe("keeperRound", () => {
@@ -224,7 +237,7 @@ describe("keeperRound", () => {
     expect(chain.state.reads).toBe(3);
   });
 
-  it("goes on with the other files when one fails, and picks it up next round", async () => {
+  it("goes on with the other files when a claim fails, and picks it up next round", async () => {
     const ours = epochOf(2);
     const theirs = epochOf(3, { campaign: OTHER });
     const chain = chainOf([onChain(ours, 0), onChain(theirs, 0)]);
@@ -232,9 +245,12 @@ describe("keeperRound", () => {
       { path: "ours.json", epoch: ours },
       { path: "theirs.json", epoch: theirs },
     ];
-    chain.state.refuse = (campaign) => campaign === CAMPAIGN;
+    chain.state.refuse = (shard) => shard.campaign === CAMPAIGN;
     const first = await keeperRound(files, { ...chain, batch: 16 });
-    expect(first.files).toEqual([{ ...settled("ours.json"), error: "the node refused it" }, settled("theirs.json")]);
+    expect(first.files).toEqual([
+      { ...settled("ours.json"), open: [{ shard: 0, leaves: 2 }], errors: ["shard 0: the node refused it"] },
+      settled("theirs.json"),
+    ]);
     expect(first.claims.map((c) => c.path)).toEqual(["theirs.json"]);
     expect(chain.unpaid()).toBe(2);
 
@@ -242,6 +258,69 @@ describe("keeperRound", () => {
     const second = await keeperRound(files, { ...chain, batch: 16 });
     expect(second.claims.map((c) => c.path)).toEqual(["ours.json"]);
     expect(chain.unpaid()).toBe(0);
+  });
+
+  it("goes on with the other shards of a file when one shard's claim fails", async () => {
+    const epoch = epochOf(6, { maxLeaves: 2 }); // three shards of two leaves
+    const chain = chainOf([onChain(epoch, 0), onChain(epoch, 1), onChain(epoch, 2, { claimableAt: OPENS + HOUR })]);
+    chain.state.refuse = (shard) => shard.shard === 0;
+    const report = await keeperRound([{ path: "epoch-0.json", epoch }], { ...chain, batch: 1 });
+    // Shard 0 is tried once and left; shard 1 is paid leaf by leaf; shard 2 is still known to be waiting.
+    expect(report.claims.map((c) => [c.shard, c.leaves])).toEqual([
+      [1, 1],
+      [1, 1],
+    ]);
+    expect(report.files).toEqual([
+      {
+        ...settled("epoch-0.json"),
+        open: [{ shard: 0, leaves: 2 }],
+        waiting: [{ shard: 2, claimableAt: OPENS + HOUR, leaves: 2 }],
+        errors: ["shard 0: the node refused it"],
+      },
+    ]);
+    expect(pauseAfter(report, OPENS + HOUR - 30_000, HOUR)).toBe(30_000);
+  });
+
+  it("reads the campaign again after a claim that failed, before its next file", async () => {
+    const first = epochOf(2);
+    const second = epochOf(2, { epoch: 1 });
+    const chain = chainOf([onChain(first, 0), onChain(second, 0)]);
+    // While the keeper's claim on epoch 0 is refused, someone else pays all of epoch 1.
+    chain.state.refuse = (shard) => {
+      if (shard.epoch !== 0) return false;
+      chain.rival(second, 0, [0, 1]);
+      return true;
+    };
+    const report = await keeperRound(
+      [
+        { path: "epoch-0.json", epoch: first },
+        { path: "epoch-1.json", epoch: second },
+      ],
+      { ...chain, batch: 16 },
+    );
+    expect(report.claims).toEqual([]);
+    expect(report.files[0]!.errors).toEqual(["shard 0: the node refused it"]);
+    // Epoch 1 is seen as it now is: paid, with nothing to try and nothing failed.
+    expect(report.files[1]).toEqual(settled("epoch-1.json"));
+  });
+
+  it("reports a campaign it cannot read, and serves the others", async () => {
+    const ours = epochOf(2);
+    const theirs = epochOf(3, { campaign: OTHER });
+    const chain = chainOf([onChain(ours, 0), onChain(theirs, 0)]);
+    chain.state.unreadable = (campaign) => campaign === CAMPAIGN;
+    const report = await keeperRound(
+      [
+        { path: "ours.json", epoch: ours },
+        { path: "theirs.json", epoch: theirs },
+      ],
+      { ...chain, batch: 16 },
+    );
+    expect(report.files).toEqual([
+      { ...settled("ours.json"), errors: ["the indexer did not answer"] },
+      settled("theirs.json"),
+    ]);
+    expect(report.claims.map((c) => c.path)).toEqual(["theirs.json"]);
   });
 
   it("claims nothing from a shard whose root is not the file's", async () => {
@@ -304,8 +383,9 @@ describe("describeRound and pauseAfter", () => {
         ],
         mismatched: [3],
         absent: [4, 5],
+        errors: [],
       },
-      { ...settled("epoch-2.json"), error: "the node refused it" },
+      { ...settled("epoch-2.json"), errors: ["shard 0: the node refused it", "the indexer did not answer"] },
     ],
   };
 
@@ -316,7 +396,8 @@ describe("describeRound and pauseAfter", () => {
       `epoch-1.json: shard 2: 1 leaf(s), claims open at ${new Date(OPENS + 2 * HOUR).toISOString()}`,
       "epoch-1.json: shard 3: the root on chain is not this file's, so nothing is claimed",
       "epoch-1.json: shard 4, 5: not on chain",
-      "epoch-2.json: failed: the node refused it",
+      "epoch-2.json: failed: shard 0: the node refused it",
+      "epoch-2.json: failed: the indexer did not answer",
     ]);
     expect(describeRound({ claims: [], files: [settled("paid.json")] })).toEqual([]);
   });
@@ -377,6 +458,23 @@ describe("epochFiles", () => {
     const { files, problems } = epochFiles([named, join(dir, "epochs"), inside]);
     expect(files.map((f) => f.path)).toEqual([named, inside]);
     expect(problems).toEqual([]);
+  });
+
+  it("reads past a folder it cannot open", () => {
+    const dir = folder();
+    const locked = join(dir, "a");
+    put(join(locked, "epoch-0.json"), epochToJson(epochOf(2)));
+    const good = put(join(dir, "b", "epoch-1.json"), epochToJson(epochOf(2, { epoch: 1 })));
+    chmodSync(locked, 0o000);
+    try {
+      const { files, problems } = epochFiles([dir]);
+      // A superuser opens any folder, so there the point cannot be made.
+      if (process.getuid?.() === 0) return;
+      expect(files.map((f) => f.path)).toEqual([good]);
+      expect(problems.map((p) => p.path)).toEqual([locked]);
+    } finally {
+      chmodSync(locked, 0o700);
+    }
   });
 
   it("reports what it cannot read and returns the rest", () => {

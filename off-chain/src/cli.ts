@@ -106,10 +106,11 @@ Engine:
   epoch-post <campaign> <allocations.json> [--ttl DUR] [--max-leaves N]
   claim <epoch-file> [--for ADDR|CRED] [--batch N]
   keeper [epoch-file|folder]... [--every DUR] [--batch N] [--once] [--dry-run]
-                                           claim for every beneficiary as each window closes: a
-                                           round over the epoch files (default: all in epochs/)
-                                           every DUR (default 5m). --once: a single round.
-                                           --dry-run: a single round that only lists what is open
+                                           claim for every beneficiary, in rounds over the epoch
+                                           files (default: all in epochs/), pausing DUR between
+                                           rounds (default 5m), or less when a window closes
+                                           sooner. --once: a single round. --dry-run: a single
+                                           round that claims nothing and says where each file stands
   veto <campaign> <epoch> [--shard I] [--as owner|guardian]
                                            every pending shard of the epoch, in one transaction
   reclaim <campaign> [--epoch N]           every expired shard, up to 16 per transaction
@@ -645,7 +646,8 @@ async function keeperCommand(args: string[]): Promise<void> {
   const given = positionals.length > 0;
   const paths = given ? positionals : [EPOCHS_DIR];
   const every = parseDuration(values.every);
-  if (every < 1000) throw new Error("--every must be at least 1s");
+  // A timer cannot wait much longer than 24 days, and a keeper should not.
+  if (every < 1000 || every > 86_400_000) throw new Error("--every must be between 1s and 1d");
   const batch = parseIndex(values.batch, "--batch");
   if (batch < 1) throw new Error("--batch must be at least 1");
   const dryRun = values["dry-run"];
@@ -656,7 +658,7 @@ async function keeperCommand(args: string[]): Promise<void> {
   say(
     dryRun
       ? `Dry run over ${paths.join(", ")}: nothing is submitted.`
-      : `Keeper over ${paths.join(", ")}: ${once ? "one round" : `a round every ${values.every}`}, ` +
+      : `Keeper over ${paths.join(", ")}: ${once ? "one round" : `${values.every} between rounds`}, ` +
           `up to ${batch} leaf(s) per transaction, paid for by ${address}.`,
   );
   let last: string | undefined;
@@ -677,16 +679,18 @@ async function keeperCommand(args: string[]): Promise<void> {
         const leaves = report.claims.reduce((n, c) => n + c.leaves, 0);
         say(`${leaves} leaf(s) claimed in ${report.claims.length} transaction(s).`);
       }
-      const left = [
-        ...problems.map((p) => `${p.path}: not read: ${p.problem}`),
-        ...(files.length === 0 ? ["No epoch files yet."] : describeRound(report)),
-      ];
-      const lines = left.length > 0 ? left : ["Nothing to claim: every leaf in these files is paid."];
+      const left = [...problems.map((p) => `${p.path}: not read: ${p.problem}`), ...describeRound(report)];
+      const idle = files.length === 0 ? "No epoch files yet." : "Nothing to claim: every leaf in these files is paid.";
+      const lines = left.length > 0 ? left : [idle];
       // Round after round the same lines would say nothing new.
       if (lines.join("\n") !== last) lines.forEach(say);
       last = lines.join("\n");
       pause = pauseAfter(report, Date.now(), every);
-      failed = problems.length > 0 || report.files.some((f) => f.error !== undefined);
+      // What a single round answers for: a path or the chain not read, a claim
+      // that failed, a root that is not the file's, a leaf left open.
+      failed =
+        problems.length > 0 ||
+        report.files.some((f) => f.errors.length > 0 || f.mismatched.length > 0 || (!dryRun && f.open.length > 0));
     } catch (err) {
       // The chain could not be read. The next round asks again.
       failed = true;

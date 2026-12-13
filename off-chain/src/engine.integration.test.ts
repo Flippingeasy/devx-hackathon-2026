@@ -274,7 +274,7 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
         return txHash;
       },
     };
-    const settled = { path: "epoch-1.json", open: [], waiting: [], mismatched: [], absent: [] };
+    const settled = { path: "epoch-1.json", open: [], waiting: [], mismatched: [], absent: [], errors: [] };
     expect(await keeperRound(keeperFiles, keeper)).toEqual({
       claims: [],
       files: [

@@ -49,10 +49,12 @@ campaign brought in is the next step.
 
 Rewards do not have to wait for their recipients. A claim needs no signature
 from its beneficiary and can pay only into that beneficiary's vesting UTxO, so
-anyone can submit it for them. The `keeper` command does: it watches the
-published epoch files and claims every leaf as its window closes, and
-recipients only withdraw. Whoever runs it pays the transaction fees, and the
-minimum ada of a vesting output whose reward does not cover it.
+anyone can submit it for them. The `keeper` command does so in rounds: each
+round reads the epoch files it is given and claims every leaf whose window has
+closed, and the next starts after a pause, or sooner when a window it is
+waiting for closes. Recipients only withdraw. Whoever runs it pays the
+transaction fees, from a wallet at a key address, and the minimum ada of a
+vesting output whose reward does not cover it.
 
 What the validator guarantees, each with tests:
 
@@ -132,7 +134,7 @@ just -f off-chain/Justfile epoch-post <campaign> allocations.json
 just -f off-chain/Justfile verify-epoch epochs/<campaign>/epoch-0.json --snapshots snapshots.json
 # After the challenge window:
 just -f off-chain/Justfile claim epochs/<campaign>/epoch-0.json
-# Or leave a keeper running: it claims for every recipient as each window closes.
+# Or leave a keeper running: it claims for every recipient once each window has closed.
 just -f off-chain/Justfile keeper
 just -f off-chain/Justfile withdraw
 just -f off-chain/Justfile report

@@ -92,8 +92,8 @@ export type FileReport = {
   waiting: EpochWork["waiting"];
   mismatched: number[];
   absent: number[];
-  /** Why the round stopped serving this file, if it did. */
-  error?: string;
+  /** What went wrong: a claim that failed, with its shard, or a read of the chain. */
+  errors: string[];
 };
 
 /** What one round did, and what it left. */
@@ -121,9 +121,9 @@ export type KeeperOptions = {
 
 /**
  * One round: claim every open leaf of every file, at most `batch` leaves of
- * one shard per transaction. A file that fails (its claim is refused, its
- * shard was spent by someone else first) is reported and the rest go on; the
- * next round reads the chain again and picks up from there.
+ * one shard per transaction. A shard whose claim fails (it is refused, or
+ * someone else spent the shard first) is reported and left for the next
+ * round, which reads the chain again; the other shards and files go on.
  */
 export async function keeperRound(files: EpochFile[], options: KeeperOptions): Promise<RoundReport> {
   const { engine, submit, batch, dryRun = false, onClaim } = options;
@@ -142,43 +142,49 @@ export async function keeperRound(files: EpochFile[], options: KeeperOptions): P
     return shards;
   };
 
+  const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
   for (const { path, epoch } of files) {
     const campaign = epoch.campaign.toLowerCase();
+    const errors: string[] = [];
+    // Shards whose claim failed in this round: not tried again until the next.
+    const failed = new Set<number>();
+    let work: EpochWork = { open: [], waiting: [], mismatched: [], absent: [] };
     try {
-      let work = epochWork(epoch, await shardsOf(campaign), now);
+      work = epochWork(epoch, await shardsOf(campaign), now);
       // No more transactions than the file's leaves could fill: were the chain
       // to go on showing a claimed leaf as open, the round would still end.
       let left = dryRun ? 0 : epoch.shards.reduce((n, s) => n + Math.ceil(s.leaves.length / batch), 0);
-      while (work.open.length > 0 && left > 0) {
-        const { shard, items } = work.open[0]!;
-        const some = items.slice(0, batch);
-        const txHash = await submit(await engine.claim([{ shard, items: some }]));
-        const claimed = { path, campaign, epoch: epoch.epoch, shard: shard.datum.shard, leaves: some.length, txHash };
-        report.claims.push(claimed);
-        onClaim?.(claimed);
-        left -= 1;
-        // The claim spent the shard's UTxO: read the campaign again.
+      for (; left > 0; left -= 1) {
+        const next = work.open.find((c) => !failed.has(c.shard.datum.shard));
+        if (next === undefined) break;
+        const shard = next.shard.datum.shard;
+        const some = next.items.slice(0, batch);
+        try {
+          const txHash = await submit(await engine.claim([{ shard: next.shard, items: some }]));
+          const claimed = { path, campaign, epoch: epoch.epoch, shard, leaves: some.length, txHash };
+          report.claims.push(claimed);
+          onClaim?.(claimed);
+        } catch (err) {
+          failed.add(shard);
+          errors.push(`shard ${shard}: ${message(err)}`);
+        }
+        // The claim spent the shard's UTxO, or something else did: read the campaign again.
         live.delete(campaign);
         work = epochWork(epoch, await shardsOf(campaign), now);
       }
-      report.files.push({
-        path,
-        open: work.open.map((c) => ({ shard: c.shard.datum.shard, leaves: c.items.length })),
-        waiting: work.waiting,
-        mismatched: work.mismatched,
-        absent: work.absent,
-      });
     } catch (err) {
-      live.delete(campaign);
-      report.files.push({
-        path,
-        open: [],
-        waiting: [],
-        mismatched: [],
-        absent: [],
-        error: err instanceof Error ? err.message : String(err),
-      });
+      // The campaign's shards could not be read: nothing is known of this file.
+      work = { open: [], waiting: [], mismatched: [], absent: [] };
+      errors.push(message(err));
     }
+    report.files.push({
+      path,
+      open: work.open.map((c) => ({ shard: c.shard.datum.shard, leaves: c.items.length })),
+      waiting: work.waiting,
+      mismatched: work.mismatched,
+      absent: work.absent,
+      errors,
+    });
   }
   return report;
 }
@@ -188,7 +194,7 @@ export function describeRound(report: RoundReport): string[] {
   const lines: string[] = [];
   for (const file of report.files) {
     const say = (text: string) => lines.push(`${file.path}: ${text}`);
-    if (file.error !== undefined) say(`failed: ${file.error}`);
+    for (const error of file.errors) say(`failed: ${error}`);
     for (const o of file.open) say(`shard ${o.shard}: ${o.leaves} leaf(s) to claim`);
     for (const w of file.waiting) {
       say(`shard ${w.shard}: ${w.leaves} leaf(s), claims open at ${new Date(w.claimableAt).toISOString()}`);
@@ -219,29 +225,39 @@ const EPOCH_FILE_NAME = /epoch-\d+\.json$/;
 
 /**
  * The epoch files at `paths`: each path is a file, or a folder searched all
- * the way down for files named like epoch files. A path or file that cannot
- * be read is listed in `problems`, and the rest are returned, by campaign and
- * epoch.
+ * the way down for files named like epoch files. A path, folder or file that
+ * cannot be read is listed in `problems`, and the rest are returned, by
+ * campaign and epoch.
  */
 export function epochFiles(paths: string[]): { files: EpochFile[]; problems: { path: string; problem: string }[] } {
   const found = new Set<string>();
   const problems: { path: string; problem: string }[] = [];
   const fail = (path: string, err: unknown) =>
     problems.push({ path, problem: err instanceof Error ? err.message : String(err) });
-  const walk = (dir: string) => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  const walk = (dir: string): void => {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      fail(dir, err);
+      return;
+    }
+    for (const entry of entries) {
       const path = join(dir, entry.name);
       if (entry.isDirectory()) walk(path);
       else if (entry.isFile() && EPOCH_FILE_NAME.test(entry.name)) found.add(path);
     }
   };
   for (const path of paths) {
+    let folder;
     try {
-      if (statSync(path).isDirectory()) walk(path);
-      else found.add(path);
+      folder = statSync(path).isDirectory();
     } catch (err) {
       fail(path, err);
+      continue;
     }
+    if (folder) walk(path);
+    else found.add(path);
   }
   const files: EpochFile[] = [];
   for (const path of found) {
