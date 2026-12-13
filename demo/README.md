@@ -15,6 +15,7 @@ Each epoch's published file (the leaves with their proofs) is in
 | `snapshots-epoch-3.json`, `allocations-epoch-3.json` | A later period, after a fourth holder joined: 90 test ada, posted as epoch 3. |
 | `snapshots-epoch-4.json`, `allocations-epoch-4.json` | The next period, with a fifth holder: 100 test ada, posted as epoch 4. |
 | `short/` | Snapshots and the split for the short-lived campaign's only epoch. |
+| `keeper/` | Snapshots, the split and the epoch file (`epoch-0.json`) for the keeper campaign's only epoch: 30 test ada over five holders, all paid out by the keeper. |
 
 To check an epoch against its snapshots and its campaign's terms, from the
 repository root:

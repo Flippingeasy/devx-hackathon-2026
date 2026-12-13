@@ -245,7 +245,7 @@ Deployed on 11 December 2026 from the current validator.
 | Linear vesting script hash (ContractsLibrary) | `22de5b9b3db7c2e9f7cef943d5c8a6e667193114328c9676276a8bb1` |
 | Linear vesting address | `addr_test1wq3dukum8kmu960hemu584wg5mnxwxf3zsege9nkya4ghvg0mmkaq` |
 | Demo token `DEMO-LP` policy ID | `600af10edd5d1cbc6f3623e57267d631b9258219bf47d30d562a1fd6` |
-| Terms hash of both campaigns | `8dacd8f013c8d28372087b551e30f99569974eef3c2d7f0f4aef344110b9ab0f` |
+| Terms hash of all three campaigns | `8dacd8f013c8d28372087b551e30f99569974eef3c2d7f0f4aef344110b9ab0f` |
 
 **Showcase campaign** `9b2383d1c356361c4f4f30b5f084b2b67bcaf39dde427c921aa35f5a`
 rewards the holders of `DEMO-LP` in test ada, pro-rata to balance × time:
@@ -281,7 +281,22 @@ had a 30-minute claim deadline, so that its whole life could run in a day:
 | Reclaim the unclaimed rewards after the deadline | `47d48a8adc2952f6962786656efd2e4fcc76d5718057c19c1085f785ced748a0` |
 | Close the campaign: the unallocated budget returns to the funder | `f25fac7d88338533c4555266c0c7bc95aa0528c880367276ef29f841b2ec624e` |
 
-Between the two campaigns, every action has run on preprod: create, post,
+**Keeper campaign** `aeba48e952d486c06ea6ac6ecc6850c1331854148a5e1367a39fc1bb`
+was paid out by the keeper alone, on 13 December. `keeper --batch 2` was left
+running while the epoch was still inside its window, and no recipient
+submitted anything:
+
+| Step | Transaction |
+|---|---|
+| Create the campaign (40 test ada) | `25f39fd0959e7bcdc937d05588460a4d6db24edb3d326df4edb2abdbce4fd6f6` |
+| Post epoch 0 (30 test ada, five rewards); claims open at 09:45:21 UTC | `968cf90c736fe5765aac1ee13e746ff66bb2e38d06d12f085903d239bd0408f6` |
+| The keeper pays two rewards into vesting, in the block of 09:46:06 UTC | `ccaa63a9f662462dd6686d9e80a5cffcd969c6d22660590caaffd07efc8f5ff3` |
+| It pays two more | `e41e63af7519c23b2dcc573904d901355bf8484221c439d44a42df3c8ace50a4` |
+| It pays the last one | `70bd0480bacb7a571f0fdd4e5508de35a302cd233bf3a692a50dda65d3089d25` |
+| Reclaim the emptied shard after the deadline: its deposit returns to the funder | `9c3399392ae7fe5e094112e71d9f8e1f8cbd735ed24fa41f6c848bd4a1eed49c` |
+| Close the campaign: the unallocated 10 test ada returns to the funder | `26db89dd4c37b15cc69e611c9ceb945a5654783eb788c38fb8bbff560723034b` |
+
+Between the three campaigns, every action has run on preprod: create, post,
 veto, claim, withdraw, reclaim and close.
 
 [`demo/`](demo/README.md) holds the snapshots and splits behind every epoch,
