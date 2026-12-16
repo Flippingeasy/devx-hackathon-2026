@@ -843,6 +843,7 @@ async function keeperCommand(args: string[]): Promise<void> {
     );
   }
   if (values.from.length > 0) say(`Epoch files are also read from ${values.from.join(", ")}.`);
+  let heartbeatFailed = false;
   let last: string | undefined;
   for (;;) {
     let pause = every;
@@ -902,7 +903,15 @@ async function keeperCommand(args: string[]): Promise<void> {
       say(`Round failed: ${err instanceof Error ? err.message : String(err)}`);
     }
     // Written after every round, good or bad: its age says whether the keeper is stuck.
-    if (values.heartbeat !== undefined) writeFileSync(values.heartbeat, `${iso(Date.now())}\n`);
+    if (values.heartbeat !== undefined) {
+      try {
+        writeFileSync(values.heartbeat, `${iso(Date.now())}\n`);
+      } catch (err) {
+        // No reason to stop paying people: whatever watches the file sees it go stale.
+        if (!heartbeatFailed) say(`The heartbeat file cannot be written: ${err instanceof Error ? err.message : String(err)}`);
+        heartbeatFailed = true;
+      }
+    }
     if (once) {
       if (failed) process.exitCode = 1;
       return;
