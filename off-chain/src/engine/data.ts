@@ -82,6 +82,14 @@ export type CampaignDatum = {
   /** POSIX ms. */
   claimDeadline: number;
   nextEpoch: number;
+  /** Lovelace one qualifying claim may take; 0 turns bounties off. Fixed at creation. */
+  bounty: bigint;
+  /** Leaves of at least `minLeaf` a claim must pay in one shard to qualify, unless it finishes the shard. At least 1. */
+  bountyBatch: number;
+  /** Lovelace held for bounties and not yet given to a shard. Never charged the fee. */
+  bountyBudget: bigint;
+  /** The smallest leaf that counts towards a bounty, in reward units. At least 1. Fixed at creation. */
+  minLeaf: bigint;
 };
 
 export type ShardDatum = {
@@ -103,6 +111,14 @@ export type ShardDatum = {
   vestStart: number;
   vestEnd: number;
   recoveryTime: number;
+  /** Copied from the campaign. */
+  bounty: bigint;
+  /** Copied from the campaign. */
+  bountyBatch: number;
+  /** Lovelace this shard still holds for bounties. */
+  bountyLeft: bigint;
+  /** Copied from the campaign. */
+  minLeaf: bigint;
 };
 
 export type EngineDatum =
@@ -120,7 +136,8 @@ export type ClaimItem = {
 
 export type SpendAction =
   | { type: "PostEpoch"; contIx: number; shards: ShardSpec[] }
-  | { type: "TopUp"; contIx: number; amount: bigint; feeIx: number }
+  /** `amount` goes to the reward budget, `bountyAmount` lovelace to the bounty budget. */
+  | { type: "TopUp"; contIx: number; amount: bigint; feeIx: number; bountyAmount: bigint }
   | { type: "Close"; outIx: number }
   | { type: "Claim"; contIx: number; claims: ClaimItem[] }
   | { type: "Veto"; outIx: number }
@@ -148,14 +165,22 @@ export function outRefToData(ref: OutRef): Data {
 }
 
 /**
- * The tag a payment the engine demands carries as its inline datum: the
- * output reference of the input it answers for. A fee is tagged with the seed
- * (at creation) or the campaign input (at a top-up), a refund with the shard
- * input, and a closing payout with the campaign input, so no output can be
+ * The tag a refund or a closing payout carries as its inline datum: the output
+ * reference of the shard or campaign input it answers for, so no output can be
  * counted twice.
  */
 export function tagToData(ref: OutRef): Data {
   return outRefToData(ref);
+}
+
+/**
+ * The tag a fee output carries, `FeeTag { engine, payer }`: the engine's
+ * script hash, and the input the deposit answers for (the seed at creation,
+ * the campaign at a top-up). The hash is there because two deployments of the
+ * engine can name the same input in one transaction.
+ */
+export function feeTagToData(engine: string, payer: OutRef): Data {
+  return mConStr0([engine, outRefToData(payer)]);
 }
 
 export { credentialToData };
@@ -202,6 +227,10 @@ export function campaignDatumToData(c: CampaignDatum): Data {
     c.recoveryGrace,
     c.claimDeadline,
     c.nextEpoch,
+    c.bounty,
+    c.bountyBatch,
+    c.bountyBudget,
+    c.minLeaf,
   ]);
 }
 
@@ -223,6 +252,10 @@ export function shardDatumToData(s: ShardDatum): Data {
     s.vestStart,
     s.vestEnd,
     s.recoveryTime,
+    s.bounty,
+    s.bountyBatch,
+    s.bountyLeft,
+    s.minLeaf,
   ]);
 }
 
@@ -254,7 +287,7 @@ export function spendActionToData(a: SpendAction): Data {
     case "PostEpoch":
       return mConStr(0, [a.contIx, a.shards.map(shardSpecToData)]);
     case "TopUp":
-      return mConStr(1, [a.contIx, a.amount, a.feeIx]);
+      return mConStr(1, [a.contIx, a.amount, a.feeIx, a.bountyAmount]);
     case "Close":
       return mConStr(2, [a.outIx]);
     case "Claim":
@@ -444,7 +477,7 @@ export function protocolSettingsFromData(value: unknown): EngineParams {
 }
 
 export function campaignDatumFromData(value: unknown, what = "CampaignDatum"): CampaignDatum {
-  const f = fieldsOf(value, 0, 12, what);
+  const f = fieldsOf(value, 0, 16, what);
   return {
     id: bytesOf(f[0], `${what}.id`, 28),
     owner: plutusAddressFromData(f[1], `${what}.owner`),
@@ -458,11 +491,15 @@ export function campaignDatumFromData(value: unknown, what = "CampaignDatum"): C
     recoveryGrace: numberOf(f[9], `${what}.recovery_grace`),
     claimDeadline: numberOf(f[10], `${what}.claim_deadline`),
     nextEpoch: numberOf(f[11], `${what}.next_epoch`),
+    bounty: intOf(f[12], `${what}.bounty`),
+    bountyBatch: numberOf(f[13], `${what}.bounty_batch`),
+    bountyBudget: intOf(f[14], `${what}.bounty_budget`),
+    minLeaf: intOf(f[15], `${what}.min_leaf`),
   };
 }
 
 export function shardDatumFromData(value: unknown, what = "ShardDatum"): ShardDatum {
-  const f = fieldsOf(value, 0, 16, what);
+  const f = fieldsOf(value, 0, 20, what);
   return {
     campaign: bytesOf(f[0], `${what}.campaign`),
     epoch: numberOf(f[1], `${what}.epoch`),
@@ -480,6 +517,10 @@ export function shardDatumFromData(value: unknown, what = "ShardDatum"): ShardDa
     vestStart: numberOf(f[13], `${what}.vest_start`),
     vestEnd: numberOf(f[14], `${what}.vest_end`),
     recoveryTime: numberOf(f[15], `${what}.recovery_time`),
+    bounty: intOf(f[16], `${what}.bounty`),
+    bountyBatch: numberOf(f[17], `${what}.bounty_batch`),
+    bountyLeft: intOf(f[18], `${what}.bounty_left`),
+    minLeaf: intOf(f[19], `${what}.min_leaf`),
   };
 }
 
@@ -540,12 +581,13 @@ export function spendActionFromData(value: unknown): SpendAction {
       };
     }
     case 1: {
-      const [contIx, amount, feeIx] = fieldsOf(value, 1, 3, `${what}.TopUp`);
+      const [contIx, amount, feeIx, bountyAmount] = fieldsOf(value, 1, 4, `${what}.TopUp`);
       return {
         type: "TopUp",
         contIx: numberOf(contIx, "TopUp.cont_ix"),
         amount: intOf(amount, "TopUp.amount"),
         feeIx: numberOf(feeIx, "TopUp.fee_ix"),
+        bountyAmount: intOf(bountyAmount, "TopUp.bounty_amount"),
       };
     }
     case 2:

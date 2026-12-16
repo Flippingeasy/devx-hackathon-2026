@@ -9,6 +9,7 @@
 // bundle.
 export * from "./engine/audit.js";
 export * from "./engine/bits.js";
+export * from "./engine/bounty.js";
 export * from "./engine/builders.js";
 export * from "./engine/data.js";
 export * from "./engine/engine.js";

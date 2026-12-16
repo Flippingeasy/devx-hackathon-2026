@@ -10,6 +10,7 @@ import type { ScriptAuthorizer } from "@contracts-library/meshjs";
 
 import { chainTime, decodeSettings, type EngineProvider, findSettingsUtxo, type SettingsRef } from "../settings.js";
 import { isClaimed } from "./bits.js";
+import { type ClaimEarnings, claimEarnings } from "./bounty.js";
 import * as tx from "./builders.js";
 import type { CampaignUtxo, SettingsUtxo, ShardClaims, ShardUtxo } from "./builders.js";
 import { type Credential, engineDatumFromCbor, type OutRef, sameCredential, type ShardSpec } from "./data.js";
@@ -178,10 +179,23 @@ export class CampaignEngine {
     return tx.createCampaign(this.context(), { ...args, settings, now });
   }
 
-  /** Add `amount` to a campaign's budget. */
-  async topUp(id: string, amount: bigint, authorizer?: ScriptAuthorizer): Promise<BuiltTx> {
+  /** Add `amount` to a campaign's budget, and `bountyAmount` lovelace to its bounty budget. */
+  async topUp(
+    id: string,
+    amount: bigint,
+    options: { bountyAmount?: bigint; authorizer?: ScriptAuthorizer } = {},
+  ): Promise<BuiltTx> {
     const [settings, campaign] = await Promise.all([this.settings(), this.requireCampaign(id)]);
-    return tx.topUp(this.context(), { settings, campaign, amount, ...(authorizer && { authorizer }) });
+    return tx.topUp(this.context(), { settings, campaign, amount, ...options });
+  }
+
+  /**
+   * What a claim of a full batch of `leaves` costs an operator at its most
+   * expensive, and the bounty it needs; undefined when it fits in no
+   * transaction. See `quoteClaim` in ./builders.ts.
+   */
+  quoteClaim(terms: tx.QuoteTerms, leaves: number, minReward?: bigint): Promise<tx.ClaimQuote | undefined> {
+    return tx.quoteClaim(this.context(), terms, leaves, minReward);
   }
 
   /**
@@ -211,15 +225,22 @@ export class CampaignEngine {
   }
 
   /**
-   * Claim a batch of leaves, from one shard or several (see `claimable`). Each
-   * shard may be given as read (`ShardUtxo`) or as a plain UTxO; the same
+   * Claim a batch of leaves, from one shard or several (see `claimable`), and
+   * take the bounty each shard's leaves earn unless `declineBounty`. Each shard
+   * may be given as read (`ShardUtxo`) or as a plain UTxO; the same
    * holds for `veto` and `reclaim`.
    */
   async claim(
     claims: (Omit<ShardClaims, "shard"> & { shard: ShardUtxo | UtxoInput })[],
+    options: { declineBounty?: boolean } = {},
   ): Promise<BuiltTx> {
     const read = claims.map((c) => ({ shard: tx.asShard(c.shard, this.engine), items: c.items }));
-    return tx.claim(this.context(), { claims: read, now: await this.now() });
+    return tx.claim(this.context(), { claims: read, now: await this.now(), ...options });
+  }
+
+  /** What a built claim leaves its submitter with: the bounty, less the fee and the ada it adds. */
+  earnings(built: BuiltTx, claims: ShardClaims[]): ClaimEarnings {
+    return claimEarnings(built, claims);
   }
 
   /**
@@ -250,7 +271,8 @@ export class CampaignEngine {
 
   /**
    * Close a campaign: burn its NFT and pay the funder everything it holds (the
-   * unallocated budget and its deposit), at the owner's address.
+   * unallocated budget, the bounty budget and its deposit), at the owner's
+   * address.
    */
   async close(id: string, options: { authorizer?: ScriptAuthorizer } = {}): Promise<BuiltTx> {
     return tx.close(this.context(), { campaign: await this.requireCampaign(id), ...options });

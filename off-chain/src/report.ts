@@ -1,4 +1,5 @@
 import { parseFixed } from "./cli-args.js";
+import { formatAda, shardBounty } from "./engine/bounty.js";
 import type { CampaignUtxo, ShardUtxo } from "./engine/builders.js";
 import { decimal, type Epoch } from "./engine/rewards.js";
 import type { Terms } from "./engine/terms.js";
@@ -39,6 +40,19 @@ export type CampaignSummary = {
   unallocated?: bigint;
   nextEpoch?: number;
   claimDeadline?: number;
+  /** The campaign's bounty, when it pays one, in lovelace. */
+  bounty?: {
+    amount: bigint;
+    batch: number;
+    /** The smallest leaf that counts, in reward units. */
+    minLeaf: bigint;
+    /** Not yet given to a shard, while the campaign is open. */
+    unallocated?: bigint;
+    /** Still held by the shards on chain. */
+    left: bigint;
+    /** Earned by claims on the shards on chain. */
+    earned: bigint;
+  };
   epochs: EpochSummary[];
   allocated: bigint;
   claimed: bigint;
@@ -79,6 +93,8 @@ export function summarizeCampaign(
     };
   });
   const sum = (pick: (e: EpochSummary) => bigint) => summaries.reduce((acc, e) => acc + pick(e), 0n);
+  const left = live.reduce((acc, s) => acc + s.datum.bountyLeft, 0n);
+  const given = live.reduce((acc, s) => acc + shardBounty(s.datum.bounty, s.datum.bountyBatch, s.datum.leaves), 0n);
   const terms = campaign?.datum.terms ?? epochs.find((e) => e.terms !== undefined)?.terms;
   return {
     id,
@@ -90,6 +106,17 @@ export function summarizeCampaign(
       nextEpoch: campaign.datum.nextEpoch,
       claimDeadline: campaign.datum.claimDeadline,
     }),
+    ...(datum !== undefined &&
+      datum.bounty > 0n && {
+        bounty: {
+          amount: datum.bounty,
+          batch: datum.bountyBatch,
+          minLeaf: datum.minLeaf,
+          ...(campaign && { unallocated: campaign.datum.bountyBudget }),
+          left,
+          earned: given - left,
+        },
+      }),
     epochs: summaries,
     allocated: sum((e) => e.allocated),
     claimed: sum((e) => e.claimed),
@@ -101,14 +128,15 @@ export function summarizeCampaign(
   };
 }
 
-/** How terms read in a line: what qualifies and what never does. */
+/** How terms read in a line: what qualifies, the least that is paid, and what never qualifies. */
 export function describeTerms(terms: Terms): string {
   const excluded = terms.exclude.length === 0 ? "" : `, ${terms.exclude.length} credential(s) excluded`;
   const cadence =
     terms.epoch !== undefined || terms.snapshots !== undefined
       ? ` (epochs of ${terms.epoch ?? "?"}, snapshots every ${terms.snapshots ?? "?"})`
       : "";
-  return `"${terms.name}": pro-rata to balance × time of ${terms.asset}${excluded}${cadence}`;
+  const minimum = terms.version === 2 ? `, no reward below ${terms.minReward}` : "";
+  return `"${terms.name}": pro-rata to balance × time of ${terms.asset}${minimum}${excluded}${cadence}`;
 }
 
 /**
@@ -120,6 +148,13 @@ export function formatCampaignSummary(s: CampaignSummary, terms?: Terms): string
   if (s.terms !== undefined) lines.push(`  terms:           ${s.terms}`);
   if (terms !== undefined) lines.push(`                   ${describeTerms(terms)}`);
   if (s.unallocated !== undefined) lines.push(`  unallocated:     ${s.unallocated}`);
+  if (s.bounty !== undefined) {
+    const b = s.bounty;
+    const least = b.minLeaf > 1n ? ` of at least ${b.minLeaf}` : "";
+    lines.push(`  bounty:          ${formatAda(b.amount)} ada for every ${b.batch} leaves${least} of a shard, or its last ones`);
+    if (b.unallocated !== undefined) lines.push(`  bounty budget:   ${formatAda(b.unallocated)} ada not yet given to a shard`);
+    lines.push(`  bounties:        ${formatAda(b.earned)} ada earned, ${formatAda(b.left)} ada left (shards still on chain)`);
+  }
   if (s.nextEpoch !== undefined) lines.push(`  next epoch:      ${s.nextEpoch}`);
   if (s.claimDeadline !== undefined) {
     lines.push(`  claim deadline:  ${new Date(s.claimDeadline).toISOString()}`);

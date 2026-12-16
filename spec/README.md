@@ -24,3 +24,8 @@ against: if the code and the spec disagree, one of them is wrong.
 - [`campaign-engine.md`](campaign-engine.md): Sluice, the incentive campaign engine.
   Its actors, assets, datums, redeemers and byte formats, each transaction's
   rules, the invariants, and the limits of what it guarantees.
+- [`operator-bounty.md`](operator-bounty.md): the bounty that pays whoever
+  submits claims. Its rule, what it costs, how to size it and the minimum
+  reward, and what splitting a position can gain.
+- [`fluid-adapter.md`](fluid-adapter.md): how deposits in FluidTokens' lending
+  pools could count as holdings.

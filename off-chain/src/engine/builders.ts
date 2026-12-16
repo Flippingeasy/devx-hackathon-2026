@@ -21,6 +21,7 @@ import {
 import { authorizationParts, type ScriptAuthorizer } from "@contracts-library/meshjs";
 
 import { emptyBitmap, isClaimed, setClaimed } from "./bits.js";
+import { bountyTaken, claimEarnings, counts, formatAda, roundUpBounty, shardBounty, TARGET_NET } from "./bounty.js";
 import {
   addressFromBech32,
   addressToBech32,
@@ -32,6 +33,7 @@ import {
   type EngineParams,
   engineDatumFromCbor,
   engineDatumToData,
+  feeTagToData,
   isPointerAddress,
   mintActionToData,
   type OutRef,
@@ -41,8 +43,9 @@ import {
   type ShardSpec,
   spendActionToData,
   tagToData,
+  toCbor,
 } from "./data.js";
-import { verify } from "./merkle.js";
+import { buildTree, MAX_U64, verify } from "./merkle.js";
 import { MAX_LEAVES, MAX_SHARDS } from "./rewards.js";
 import { assetUnit, campaignId, type EngineScript, nftName, shardTokenName } from "./script.js";
 
@@ -63,6 +66,8 @@ import { assetUnit, campaignId, type EngineScript, nftName, shardTokenName } fro
 // - Value. Continuations keep everything they held, less what leaves; every
 //   output holds at least its min-ada, which the payer (the relayer, for a
 //   claim) adds where the reward alone does not cover it.
+// - Bounties. A claim that qualifies takes its bounty out of the shard, and it
+//   reaches the payer as ordinary change (./bounty.ts has the arithmetic).
 // - References. Settings is read as a reference input, and the engine script
 //   is used from a reference output when one is given.
 
@@ -88,6 +93,15 @@ export type ShardUtxo = { utxo: Utxo; datum: ShardDatum };
 
 /** The reward asset: policy id and asset name in hex; `""`, `""` is ada. */
 export type RewardAsset = { policyId: string; assetName: string };
+
+const DAY_MS = 86_400_000;
+/** The longest challenge window the engine allows, in ms: 90 days. */
+export const MAX_WINDOW = 90 * DAY_MS;
+/**
+ * The longest vesting, the longest recovery grace, and the latest claim
+ * deadline after creation, each in ms: 3,650 days.
+ */
+export const MAX_SPAN = 3_650 * DAY_MS;
 
 /** Default validity window of transactions that need an upper bound. */
 export const DEFAULT_TTL_MS = 10 * 60 * 1000;
@@ -163,7 +177,8 @@ function adjust(value: Value, unit: string, delta: bigint): Value {
  * amount can then be paid out in full without the output falling below the
  * ledger's minimum, so no later payer (a claimant, say) ever has to top it up.
  * The validator keeps the deposit locked until the output is closed, vetoed or
- * reclaimed. For a token reward both forms give the same output.
+ * reclaimed. Bounty money counts as tracked ada, so with a token reward the
+ * two forms differ only when there are bounties.
  */
 function payTo(
   params: Pick<Protocol, "coinsPerUtxoSize">,
@@ -216,6 +231,11 @@ async function protocolParams(ctx: BuildContext): Promise<Pick<Protocol, "coinsP
 /** Fail the build early, with the reason, where the validator would. */
 function check(condition: boolean, message: string): void {
   if (!condition) throw new Error(message);
+}
+
+/** What an engine output tracks: `amount` of the reward and `bounty` lovelace, with its token. */
+function tracked(token: string, unit: string, amount: bigint, bounty: bigint): Value {
+  return adjust(adjust({ [token]: 1n }, unit, amount), "lovelace", bounty);
 }
 
 /** The highest rate the engine ever charges, whatever Settings says: 10%. */
@@ -308,13 +328,42 @@ export type CreateCampaignArgs = {
   ttlMs?: number;
   /** The UTxO the campaign id derives from; one of the payer's by default. */
   seed?: UtxoInput;
+  /**
+   * The smallest reward the campaign's terms allow (`minRewardOf`), in the
+   * reward asset's smallest unit; 0, the default, for none. It is recorded on
+   * chain as `min_leaf`, so that leaves the terms rule out earn no bounty.
+   * The engine cannot read the terms: give it the same minimum they do.
+   */
+  minReward?: bigint;
+  /** A bounty for whoever submits the claims; none by default. */
+  bounty?: BountyOptions;
+};
+
+/** A campaign's bounty, as its funder sets it at creation. */
+export type BountyOptions = {
+  /** Lovelace one qualifying claim may take. Fixed for good. */
+  amount: bigint;
+  /**
+   * Leaves of one shard, worth the minimum reward or more, that a claim must
+   * pay to qualify, unless it finishes the shard. Fixed for good.
+   */
+  batch: number;
+  /** Lovelace set aside for bounties now; `topUp` adds more. Not charged the fee. */
+  budget: bigint;
+  /** Accept a bounty that nets an operator less than `TARGET_NET` per full batch. */
+  allowLow?: boolean;
 };
 
 /**
  * Build the transaction that creates a campaign: it spends the seed, mints the
  * campaign NFT, locks `budget` of the reward asset with the campaign datum
  * (plus the output's min-ada as a deposit), and pays the fee on the budget to
- * the Settings fee address.
+ * the Settings fee address. A bounty budget is locked beside the budget and
+ * pays no fee.
+ *
+ * With a bounty, a full batch is built and run first (`quoteClaim`): a batch
+ * that fits in no transaction is refused, and so is a bounty too low to leave
+ * an operator `TARGET_NET`, unless `allowLow` is set.
  */
 export async function createCampaign(
   ctx: BuildContext,
@@ -328,8 +377,13 @@ export async function createCampaign(
     Number.isSafeInteger(args.window) && args.window > 0 && args.window >= params.minWindow,
     `The window must be positive and at least ${params.minWindow} ms: an epoch with no window could never be vetoed`,
   );
+  check(args.window <= MAX_WINDOW, "The window can be at most 90 days");
   check(args.vestDuration > 0, "The vesting duration must be positive");
+  check(args.vestDuration <= MAX_SPAN, "The vesting duration can be at most 3,650 days");
   check(args.recoveryGrace > 0, "The recovery grace must be positive");
+  check(args.recoveryGrace <= MAX_SPAN, "The recovery grace can be at most 3,650 days");
+  const minReward = args.minReward ?? 0n;
+  check(minReward >= 0n && minReward <= MAX_U64, "The minimum reward must fit in 64 bits, and cannot be negative");
   check(policyId !== ctx.engine.hash, "The reward cannot be an engine token");
   check(policyId !== "" || assetName === "", "Ada has an empty asset name");
   check(/^[0-9a-fA-F]{64}$/.test(args.terms), "The terms hash must be 32 bytes of hex (see termsHash)");
@@ -345,9 +399,11 @@ export async function createCampaign(
 
   const until = slotStart(ctx.builder, args.now + (args.ttlMs ?? DEFAULT_TTL_MS));
   check(
-    args.claimDeadline > until + args.window,
-    "The claim deadline must be later than one window after the transaction's validity",
+    args.claimDeadline > until + 2 * args.window,
+    "The claim deadline must be more than two windows after the transaction's validity ends " +
+      `(${new Date(until).toISOString()}): one to challenge an epoch, one to claim it`,
   );
+  check(args.claimDeadline <= until + MAX_SPAN, "The claim deadline can be at most 3,650 days away");
 
   const seed =
     args.seed !== undefined
@@ -372,7 +428,12 @@ export async function createCampaign(
     recoveryGrace: args.recoveryGrace,
     claimDeadline: args.claimDeadline,
     nextEpoch: 0,
+    bounty: args.bounty?.amount ?? 0n,
+    bountyBatch: args.bounty?.batch ?? 1,
+    bountyBudget: args.bounty?.budget ?? 0n,
+    minLeaf: minReward > 1n ? minReward : 1n,
   };
+  if (args.bounty !== undefined) await checkBounty(ctx, datum, args.bounty, minReward);
   const unit = assetUnit(policyId, assetName);
   const fee = depositFee(args.budget, params);
   const pp = await protocolParams(ctx);
@@ -398,7 +459,7 @@ export async function createCampaign(
       referenceInput({ utxo: args.settings.utxo, label: "settings" }),
       payTo(pp, {
         address: ctx.engine.address,
-        value: adjust({ [ctx.engine.hash + nftName(id)]: 1n }, unit, args.budget),
+        value: tracked(ctx.engine.hash + nftName(id), unit, datum.budget, datum.bountyBudget),
         datum: inline({ type: "Campaign", campaign: datum }),
         label: "campaign",
         deposit: true,
@@ -408,7 +469,7 @@ export async function createCampaign(
           address: addressToBech32(params.feeAddress, ctx.builder.network.networkId),
           value: adjust({}, unit, fee),
           // The fee answers for the seed.
-          datum: { type: "inline", data: tagToData(seed) },
+          datum: { type: "inline", data: feeTagToData(ctx.engine.hash, seed) },
           label: "fee",
         }),
       validity({ until }),
@@ -422,13 +483,20 @@ export async function createCampaign(
 // Top up
 // ---------------------------------------------------------------------------
 
-/** Build the transaction that adds `amount` to a campaign's budget (the owner authorizes). */
+/**
+ * Build the transaction that adds `amount` to a campaign's budget,
+ * `bountyAmount` lovelace to its bounty budget, or both (the owner
+ * authorizes). The fee is charged on `amount` alone.
+ */
 export async function topUp(
   ctx: BuildContext,
   args: {
     settings: SettingsUtxo;
     campaign: CampaignUtxo;
+    /** Reward to add; 0 to add bounties alone. */
     amount: bigint;
+    /** Lovelace to add for bounties; 0 by default. */
+    bountyAmount?: bigint;
     /** How to invoke the owner's script, when the owner is a script credential. */
     authorizer?: ScriptAuthorizer;
   },
@@ -436,7 +504,10 @@ export async function topUp(
   const { params } = args.settings;
   const c = args.campaign.datum;
   check(!params.paused, "The protocol is paused: no top-ups");
-  check(args.amount > 0n, "The amount must be positive");
+  const bountyAmount = args.bountyAmount ?? 0n;
+  check(args.amount >= 0n && bountyAmount >= 0n, "A top-up cannot be negative");
+  check(args.amount + bountyAmount > 0n, "The amount must be positive");
+  check(bountyAmount === 0n || c.bounty > 0n, "This campaign pays no bounty, and that is fixed: the money would sit idle");
   const unit = rewardUnit(c);
   const fee = depositFee(args.amount, params);
   const pp = await protocolParams(ctx);
@@ -453,6 +524,7 @@ export async function topUp(
               contIx: tx.output("campaign"),
               amount: args.amount,
               feeIx: fee > 0n ? tx.output("fee") : 0,
+              bountyAmount,
             }),
         },
         label: "campaign",
@@ -460,8 +532,11 @@ export async function topUp(
       referenceInput({ utxo: args.settings.utxo, label: "settings" }),
       payTo(pp, {
         address: args.campaign.utxo.address,
-        value: adjust({ ...args.campaign.utxo.value }, unit, args.amount),
-        datum: inline({ type: "Campaign", campaign: { ...c, budget: c.budget + args.amount } }),
+        value: adjust(adjust({ ...args.campaign.utxo.value }, unit, args.amount), "lovelace", bountyAmount),
+        datum: inline({
+          type: "Campaign",
+          campaign: { ...c, budget: c.budget + args.amount, bountyBudget: c.bountyBudget + bountyAmount },
+        }),
         label: "campaign",
       }),
       fee > 0n &&
@@ -469,7 +544,7 @@ export async function topUp(
           address: addressToBech32(params.feeAddress, ctx.builder.network.networkId),
           value: adjust({}, unit, fee),
           // The fee answers for the campaign input.
-          datum: { type: "inline", data: tagToData(args.campaign.utxo) },
+          datum: { type: "inline", data: feeTagToData(ctx.engine.hash, args.campaign.utxo) },
           label: "fee",
         }),
       authorize(c.owner.payment, args.authorizer),
@@ -485,9 +560,11 @@ export async function topUp(
 /**
  * Build the transaction that posts the next epoch: the campaign continues with
  * `budget -= Σ total` and `next_epoch += 1`, and each shard gets its own UTxO
- * with one shard token, funded with its total (plus its min-ada as a deposit,
- * which the payer provides). Claims open at
- * `claimableAt` = the transaction's upper validity bound + the window.
+ * with one shard token, funded with its total and its bounties out of the
+ * bounty budget (plus its min-ada as a deposit, which the payer provides).
+ * Claims open at `claimableAt` = the transaction's upper validity bound + the
+ * window, which must leave at least one more window before the claim deadline.
+ * With a bounty, every shard but the last holds at least a full batch.
  */
 export async function postEpoch(
   ctx: BuildContext,
@@ -511,12 +588,30 @@ export async function postEpoch(
     check(s.total > 0n, `Shard ${i}: the total must be positive`);
     check(s.leaves >= 1 && s.leaves <= MAX_LEAVES, `Shard ${i}: 1..${MAX_LEAVES} leaves`);
   });
+  if (c.bounty > 0n) {
+    args.shards.slice(0, -1).forEach((s, i) =>
+      check(
+        s.leaves >= c.bountyBatch,
+        `Shard ${i} has ${s.leaves} leaves, fewer than the bounty's batch of ${c.bountyBatch}: only the last shard may`,
+      ),
+    );
+  }
   const allocated = args.shards.reduce((acc, s) => acc + s.total, 0n);
   check(allocated <= c.budget, `The shards allocate ${allocated}, the budget holds ${c.budget}`);
+  const bounties = args.shards.map((s) => shardBounty(c.bounty, c.bountyBatch, s.leaves));
+  const allBounties = bounties.reduce((acc, b) => acc + b, 0n);
+  check(
+    allBounties <= c.bountyBudget,
+    `The shards need ${allBounties} lovelace for bounties, the bounty budget holds ${c.bountyBudget}: top it up first`,
+  );
 
   const until = slotStart(ctx.builder, args.now + (args.ttlMs ?? DEFAULT_TTL_MS));
   const claimableAt = until + c.window;
-  check(claimableAt < c.claimDeadline, "Claims would open after the claim deadline");
+  check(
+    claimableAt + c.window <= c.claimDeadline,
+    `Claims would open at ${new Date(claimableAt).toISOString()}, less than one window before the claim deadline ` +
+      `of ${new Date(c.claimDeadline).toISOString()}: it is too late to post another epoch`,
+  );
   const vestEnd = claimableAt + c.vestDuration;
   // The funder may recover unwithdrawn vesting only once both the vesting and
   // the claim deadline have passed, plus the grace: a reward claimed at any
@@ -549,17 +644,22 @@ export async function postEpoch(
       referenceInput({ utxo: args.settings.utxo, label: "settings" }),
       payTo(pp, {
         address: args.campaign.utxo.address,
-        value: adjust({ ...args.campaign.utxo.value }, unit, -allocated),
+        value: adjust(adjust({ ...args.campaign.utxo.value }, unit, -allocated), "lovelace", -allBounties),
         datum: inline({
           type: "Campaign",
-          campaign: { ...c, budget: c.budget - allocated, nextEpoch: c.nextEpoch + 1 },
+          campaign: {
+            ...c,
+            budget: c.budget - allocated,
+            nextEpoch: c.nextEpoch + 1,
+            bountyBudget: c.bountyBudget - allBounties,
+          },
         }),
         label: "campaign",
       }),
       args.shards.map((s, i) =>
         payTo(pp, {
           address: args.campaign.utxo.address,
-          value: adjust({ [ctx.engine.hash + token]: 1n }, unit, s.total),
+          value: tracked(ctx.engine.hash + token, unit, s.total, bounties[i]!),
           datum: inline({
             type: "Shard",
             shard: {
@@ -579,6 +679,10 @@ export async function postEpoch(
               vestStart: claimableAt,
               vestEnd,
               recoveryTime,
+              bounty: c.bounty,
+              bountyBatch: c.bountyBatch,
+              bountyLeft: bounties[i]!,
+              minLeaf: c.minLeaf,
             },
           }),
           label: shardLabels[i]!,
@@ -608,8 +712,9 @@ export type ShardClaims = { shard: ShardUtxo; items: ClaimItem[] };
  * Build the transaction that pays a batch of leaves into linear vesting, from
  * one shard or several. Anyone may submit it: each reward can only reach a
  * vesting UTxO of its beneficiary. The payer covers the vesting outputs'
- * min-ada. Per shard, the outputs are its continuation and then one vesting
- * output per item, in order.
+ * min-ada, and takes the bounty each shard's items earn, as change. Per shard,
+ * the outputs are its continuation and then one vesting output per item, in
+ * order.
  */
 export async function claim(
   ctx: BuildContext,
@@ -617,6 +722,11 @@ export async function claim(
     claims: ShardClaims[];
     /** The chain's time (POSIX ms); the transaction is valid from then. */
     now: number;
+    /**
+     * Leave the bounties in the shards. They are not offered again: they go
+     * back to the funder at the reclaim.
+     */
+    declineBounty?: boolean;
   },
 ): Promise<BuiltTx> {
   check(args.claims.length > 0, "Nothing to claim");
@@ -657,6 +767,10 @@ export async function claim(
     }
     const unit = rewardUnit(d);
     const cont = `continuation-${g}`;
+    const remaining = d.remaining - paid;
+    // The datum's `bountyLeft` falls by what the claim earns, taken or not.
+    const earned = bountyTaken(d, items.filter((item) => counts(d, item)).length, remaining);
+    const kept = adjust({ ...shard.utxo.value }, unit, -paid);
     return [
       spend.plutus({
         utxo: shard.utxo,
@@ -668,8 +782,8 @@ export async function claim(
       }),
       payTo(pp, {
         address: shard.utxo.address,
-        value: adjust({ ...shard.utxo.value }, unit, -paid),
-        datum: inline({ type: "Shard", shard: { ...d, claimed, remaining: d.remaining - paid } }),
+        value: args.declineBounty ? kept : adjust(kept, "lovelace", -earned),
+        datum: inline({ type: "Shard", shard: { ...d, claimed, remaining, bountyLeft: d.bountyLeft - earned } }),
         label: cont,
       }),
       items.map((item, k) =>
@@ -702,6 +816,222 @@ export async function claim(
     );
   }
   return built;
+}
+
+// ---------------------------------------------------------------------------
+// Pricing a bounty
+// ---------------------------------------------------------------------------
+
+/** What a claim of one full batch costs whoever submits it, from a transaction built and run. */
+export type ClaimQuote = {
+  leaves: number;
+  fee: bigint;
+  /** Minimum ada the submitter adds to the vesting outputs. */
+  vestingAda: bigint;
+  /** The lowest bounty that nets `TARGET_NET`, rounded up to 0.1 ada. */
+  required: bigint;
+  /** Transaction size in bytes, and its execution units. */
+  size: number;
+  mem: bigint;
+  steps: bigint;
+};
+
+/** The fields of a campaign a quote depends on. */
+export type QuoteTerms = Pick<
+  CampaignDatum,
+  "id" | "owner" | "rewardPolicy" | "rewardName" | "window" | "vestDuration" | "recoveryGrace" | "claimDeadline"
+>;
+
+/**
+ * Price a claim of `leaves` leaves at its most expensive: build it, and run
+ * the engine on it, against a made-up full shard (2,048 leaves, so proofs of
+ * 11 steps), paid for by a made-up wallet. Nothing is looked up but the
+ * protocol parameters. Amounts are as long as they get in a transaction (9
+ * bytes), because the batch is fixed for good while top-ups raise the budget.
+ * An ada reward is priced a second time with every leaf at `minReward`, the
+ * least the terms allow, where the minimum ada an operator adds is the most it
+ * can be. The engine script is read from a reference output, as operators do;
+ * carried in the transaction it would leave little room for leaves. Returns
+ * undefined when no transaction holds that many leaves.
+ */
+export async function quoteClaim(
+  ctx: Pick<BuildContext, "builder" | "engine">,
+  terms: QuoteTerms,
+  leaves: number,
+  minReward = 0n,
+): Promise<ClaimQuote | undefined> {
+  check(Number.isInteger(leaves) && leaves >= 1, "A batch holds at least one leaf");
+  // More than this can never fit, and a batch need not be a number of leaves at all.
+  if (leaves > MAX_LEAVES) return undefined;
+  const long = await fullShardClaim(ctx, terms, leaves, LONG_AMOUNT > minReward ? LONG_AMOUNT : minReward);
+  const small = terms.rewardPolicy === "" ? await fullShardClaim(ctx, terms, leaves, minReward) : long;
+  if (long === undefined || small === undefined) return undefined;
+  const most = <T extends number | bigint>(a: T, b: T) => (a > b ? a : b);
+  const fee = most(long.fee, small.fee);
+  const vestingAda = most(long.vestingAda, small.vestingAda);
+  return {
+    leaves,
+    fee,
+    vestingAda,
+    required: roundUpBounty(TARGET_NET + fee + vestingAda),
+    size: most(long.size, small.size),
+    mem: most(long.mem, small.mem),
+    steps: most(long.steps, small.steps),
+  };
+}
+
+/** The smallest amount that CBOR writes in 9 bytes, as it does all larger ones. */
+const LONG_AMOUNT = 2n ** 32n;
+
+/** Build `quoteClaim`'s claim, its leaves worth `amount` each; undefined when it does not fit. */
+async function fullShardClaim(
+  ctx: Pick<BuildContext, "builder" | "engine">,
+  terms: QuoteTerms,
+  leaves: number,
+  amount: bigint,
+): Promise<Omit<ClaimQuote, "leaves" | "required"> | undefined> {
+  const capped = (n: bigint) => (n < 1n ? 1n : n > MAX_U64 / BigInt(MAX_LEAVES) ? MAX_U64 / BigInt(MAX_LEAVES) : n);
+  const claimedAmount = capped(amount);
+  const typical = claimedAmount > LONG_AMOUNT ? claimedAmount : LONG_AMOUNT;
+  const first = MAX_LEAVES - leaves;
+  const all = Array.from({ length: MAX_LEAVES }, (_, index) => ({
+    index,
+    beneficiary: { kind: "key" as const, hash: (index + 1).toString(16).padStart(56, "a") },
+    amount: index >= first ? claimedAmount : typical,
+  }));
+  const tree = buildTree(all);
+
+  const networkId = ctx.builder.network.networkId;
+  // Any time the network's clock knows will do, and the campaign's own is one.
+  const claimableAt = slotStart(ctx.builder, terms.claimDeadline);
+  const vestEnd = claimableAt + terms.vestDuration;
+  const bounty = 100_000_000n;
+  const datum: ShardDatum = {
+    campaign: terms.id,
+    epoch: 999,
+    shard: MAX_SHARDS - 1,
+    root: tree.root,
+    total: tree.total,
+    remaining: tree.total,
+    leaves: MAX_LEAVES,
+    claimed: emptyBitmap(MAX_LEAVES),
+    claimableAt,
+    claimDeadline: terms.claimDeadline,
+    owner: terms.owner,
+    rewardPolicy: terms.rewardPolicy,
+    rewardName: terms.rewardName,
+    vestStart: claimableAt,
+    vestEnd,
+    recoveryTime: vestEnd + terms.recoveryGrace,
+    bounty,
+    bountyBatch: leaves,
+    bountyLeft: shardBounty(bounty, leaves, MAX_LEAVES),
+    minLeaf: claimedAmount,
+  };
+  const made = (n: number, address: string, value: Value, rest: Partial<Utxo> = {}): Utxo =>
+    ({ txHash: n.toString(16).padStart(64, "f"), outputIndex: 1, address, value, ...rest }) as Utxo;
+  const deposit = 10_000_000n;
+  const shardUtxo = made(
+    1,
+    ctx.engine.address,
+    adjust(
+      tracked(ctx.engine.hash + shardTokenName(terms.id), rewardUnit(terms), tree.total, datum.bountyLeft),
+      "lovelace",
+      deposit,
+    ),
+    { datum: { type: "inline", data: { type: "CBOR", content: toCbor(engineDatumToData({ type: "Shard", shard: datum })) } } },
+  );
+  const wallet = addressToBech32(
+    {
+      payment: { kind: "key", hash: "0e".repeat(28) },
+      stake: { kind: "inline", credential: { kind: "key", hash: "0f".repeat(28) } },
+    },
+    networkId,
+  );
+  // The script as a published output holds it: what `deployReferenceScript` makes.
+  const reference = made(2, ctx.engine.address, { lovelace: 50_000_000n }, {
+    script: { type: "plutus", version: "V3", code: ctx.engine.script.code, hash: ctx.engine.hash },
+  });
+  const claims = [
+    {
+      shard: { utxo: shardUtxo, datum },
+      items: all.slice(first).map((leaf) => ({ ...leaf, proof: tree.proofs[leaf.index]! })),
+    },
+  ];
+  let built: BuiltTx;
+  try {
+    built = await claim(
+      {
+        builder: ctx.builder,
+        engine: ctx.engine,
+        referenceScript: reference,
+        payer: {
+          changeAddress: wallet,
+          utxos: [made(3, wallet, { lovelace: 10_000_000_000n }), made(4, wallet, { lovelace: 50_000_000n })],
+        },
+      },
+      { claims, now: claimableAt },
+    );
+  } catch (err) {
+    const code = (err as { code?: unknown }).code;
+    if (code === "TX_TOO_LARGE" || code === "EXUNITS_EXCEEDED") return undefined;
+    throw err;
+  }
+  const { fee, vestingAda } = claimEarnings(built, claims);
+  return {
+    fee,
+    vestingAda,
+    size: built.tx.length / 2,
+    mem: built.exUnits.mem,
+    steps: built.exUnits.steps,
+  };
+}
+
+/** The most leaves of a full shard one claim holds, at most `atMost`. */
+export async function largestBatch(
+  ctx: Pick<BuildContext, "builder" | "engine">,
+  terms: QuoteTerms,
+  minReward = 0n,
+  atMost = 64,
+): Promise<number> {
+  let fits = 0;
+  let over = atMost + 1;
+  while (over - fits > 1) {
+    const middle = Math.floor((fits + over) / 2);
+    if ((await quoteClaim(ctx, terms, middle, minReward)) !== undefined) fits = middle;
+    else over = middle;
+  }
+  return fits;
+}
+
+/** Refuse a bounty that could not work: see `createCampaign`. */
+async function checkBounty(
+  ctx: BuildContext,
+  terms: QuoteTerms,
+  bounty: BountyOptions,
+  minReward: bigint,
+): Promise<void> {
+  check(bounty.amount >= 0n, "The bounty cannot be negative");
+  check(Number.isSafeInteger(bounty.batch) && bounty.batch >= 1, "The bounty batch must be a whole number of leaves, at least 1");
+  check(bounty.budget >= 0n, "The bounty budget cannot be negative");
+  if (bounty.amount === 0n) {
+    check(bounty.budget === 0n, "A bounty budget needs a bounty: with a bounty of 0 the money would sit idle");
+    return;
+  }
+  const quote = await quoteClaim(ctx, terms, bounty.batch, minReward);
+  if (quote === undefined) {
+    const most = await largestBatch(ctx, terms, minReward, Math.min(bounty.batch, 64));
+    throw new Error(
+      `A bounty batch of ${bounty.batch} leaves does not fit in one transaction: ` +
+        `at most ${most} leaves of a full shard do. Nobody could ever claim a full batch`,
+    );
+  }
+  check(
+    bounty.allowLow === true || bounty.amount >= quote.required,
+    `A bounty of ${formatAda(bounty.amount)} ada leaves an operator less than ${formatAda(TARGET_NET)} ada per batch of ` +
+      `${bounty.batch}: it takes ${formatAda(quote.required)} ada, to cover a fee of ${formatAda(quote.fee)} and ` +
+      `${formatAda(quote.vestingAda)} of minimum ada in the vesting outputs`,
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -855,9 +1185,10 @@ export async function reclaim(
 
 /**
  * Build the transaction that closes a campaign: burns its NFT and pays the
- * funder everything the campaign UTxO holds (the unallocated budget and its
- * deposit), at the owner's address, tagged with the campaign's reference, in
- * the output labelled `payout`. Shards already posted are unaffected.
+ * funder everything the campaign UTxO holds (the unallocated budget, the
+ * bounty budget and its deposit), at the owner's address, tagged with the
+ * campaign's reference, in the output labelled `payout`. Shards already posted
+ * are unaffected.
  */
 export async function close(
   ctx: BuildContext,

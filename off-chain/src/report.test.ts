@@ -32,6 +32,10 @@ const campaignDatum: CampaignDatum = {
   recoveryGrace: 60_000,
   claimDeadline: 1_800_000_000_000,
   nextEpoch: 1,
+  bounty: 0n,
+  bountyBatch: 1,
+  bountyBudget: 0n,
+  minLeaf: 1n,
 };
 const campaign: CampaignUtxo = { utxo: utxo(campaignDatum.budget + DEPOSIT, 1), datum: campaignDatum };
 
@@ -65,6 +69,10 @@ const shard0: ShardDatum = {
   vestStart: 1_700_000_000_000,
   vestEnd: 1_700_000_060_000,
   recoveryTime: 1_700_000_120_000,
+  bounty: 0n,
+  bountyBatch: 1,
+  bountyLeft: 0n,
+  minLeaf: 1n,
 };
 const live: ShardUtxo[] = [{ utxo: utxo(shard0.remaining + DEPOSIT, 2), datum: shard0 }];
 
@@ -118,5 +126,27 @@ describe("report", () => {
     expect(summary.unallocated).toBeUndefined();
     expect(formatCampaignSummary(summary)[0]).toBe(`Campaign ${ID} (closed)`);
     expect(summarizeCampaign(ID, undefined, [], []).reward).toBe("units");
+  });
+
+  it("shows a campaign's bounty when it pays one, and nothing of it when it does not", () => {
+    expect(summarizeCampaign(ID, campaign, live, [epoch]).bounty).toBeUndefined();
+    expect(formatCampaignSummary(summarizeCampaign(ID, campaign, live, [epoch])).join()).not.toMatch(/bount/);
+    const bounty = { bounty: 7n * ADA, bountyBatch: 2 };
+    // Three leaves offer two bounties; one was earned.
+    const summary = summarizeCampaign(
+      ID,
+      { ...campaign, datum: { ...campaignDatum, ...bounty, bountyBudget: 30n * ADA } },
+      [{ ...live[0]!, datum: { ...shard0, ...bounty, bountyLeft: 7n * ADA } }],
+      [epoch],
+    );
+    expect(summary.bounty).toEqual({ amount: 7n * ADA, batch: 2, minLeaf: 1n, unallocated: 30n * ADA, left: 7n * ADA, earned: 7n * ADA });
+    const lines = formatCampaignSummary(summary);
+    expect(lines).toContain("  bounty:          7 ada for every 2 leaves of a shard, or its last ones");
+    const least = { ...summary, bounty: { ...summary.bounty!, minLeaf: 2n * ADA } };
+    expect(formatCampaignSummary(least)).toContain(
+      "  bounty:          7 ada for every 2 leaves of at least 2000000 of a shard, or its last ones",
+    );
+    expect(lines).toContain("  bounty budget:   30 ada not yet given to a shard");
+    expect(lines).toContain("  bounties:        7 ada earned, 7 ada left (shards still on chain)");
   });
 });

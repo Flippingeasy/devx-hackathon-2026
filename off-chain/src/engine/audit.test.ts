@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { auditEpoch, snapshotsMatchTerms } from "./audit.js";
+import { auditEpoch, checkSchedule, snapshotsMatchTerms } from "./audit.js";
 import { addressToBech32, type Credential } from "./data.js";
 import { allocate, buildEpoch, type Epoch, epochFromJson, epochToJson, type SnapshotFile, verifyEpoch } from "./rewards.js";
 import { appendSnapshot } from "./snapshots.js";
@@ -136,5 +136,62 @@ describe("auditing an epoch against the campaign's terms", () => {
     expect(snapshotsMatchTerms(snapshots(ASSET, [POOL, key(7)]), TERMS)).toEqual([
       `the snapshots file excludes key:${key(7).hash}, which the terms do not`,
     ]);
+  });
+
+  it("applies the terms' minimum reward", () => {
+    // Weights 1:2:3:4:5 and a little more: the first holder's share is near 70,000.
+    const text = (minReward: bigint) => termsToJson({ ...TERMS, version: 2, minReward });
+    const second = text(100_000n);
+    const committed = termsHash(second);
+    const file = snapshots();
+    const post = (minReward: bigint): Epoch =>
+      buildEpoch({
+        campaign: "0f".repeat(28),
+        epoch: 3,
+        allocations: allocate({ budget: 1_000_000n, ...file, minReward }).allocations,
+        terms: committed,
+        period: { start: file.start, end: file.end },
+      });
+    const good = auditEpoch({ epoch: post(100_000n), committed, termsText: second, snapshots: file });
+    expect(good).toMatchObject({ ok: true, problems: [] });
+    expect(good.expected).toHaveLength(4);
+    // An operator who leaves the minimum out pays a holder the terms give nothing.
+    const ignored = auditEpoch({ epoch: post(0n), committed, termsText: second, snapshots: file });
+    expect(ignored.ok).toBe(false);
+    expect(ignored.problems.join("\n")).toMatch(/whom the terms give nothing/);
+    expect(ignored.shards).toEqual([0]);
+
+    // Nobody reaches the minimum: the epoch should not exist, so all of it is wrong.
+    const high = text(900_000n);
+    const none = auditEpoch({
+      epoch: { ...honestEpoch(), terms: termsHash(high) },
+      committed: termsHash(high),
+      termsText: high,
+      snapshots: file,
+    });
+    expect(none.ok).toBe(false);
+    expect(none.problems[0]).toMatch(/nobody reaches the minimum reward of 900000/);
+    expect(none.shards).toEqual([0, 1, 2]);
+  });
+
+  it("flags an epoch posted faster than the terms' epoch length", () => {
+    const length = 24 * HOUR;
+    const opened = (...hours: number[]) => hours.map((h, epoch) => ({ epoch, claimableAt: T0 + h * HOUR }));
+    const check = (epoch: number, at: { epoch: number; claimableAt: number }[], period?: { start: number; end: number }) =>
+      checkSchedule({ epoch: { epoch, ...(period && { period }) }, length, opened: at });
+    // The first epoch has nothing to be measured against.
+    expect(check(0, opened(0))).toEqual([]);
+    expect(check(1, opened(0, 24))).toEqual([]);
+    // A job that starts a little early is on schedule; an epoch half a day early is not.
+    expect(check(1, opened(0, 22))).toEqual([]);
+    expect(check(1, opened(0, 12)).join()).toMatch(/epoch 1 was posted 12.00 h after epoch 0; .* make that 24.00 h/);
+    // One posted late does not count against the next one on time; a burst does count.
+    expect(check(2, opened(0, 40, 48))).toEqual([]);
+    expect(check(3, opened(0, 24, 25, 26))).toHaveLength(1);
+    // Only the epochs on chain are known: the rate runs from the earliest of them.
+    expect(check(3, [{ epoch: 1, claimableAt: T0 }, { epoch: 3, claimableAt: T0 + 48 * HOUR }])).toEqual([]);
+    // The period the file covers must last an epoch as well.
+    expect(check(0, [], { start: T0, end: T0 + 24 * HOUR })).toEqual([]);
+    expect(check(0, [], { start: T0, end: T0 + 2 * HOUR }).join()).toMatch(/covers 2.00 h; the terms' epochs last 24.00 h/);
   });
 });

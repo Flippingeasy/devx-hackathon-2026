@@ -12,13 +12,15 @@ import {
   parseCredential,
   parseDuration,
   parseIndex,
+  parseMinNet,
   parseRecipient,
   parseReward,
   parseWhen,
   termsFromOptions,
 } from "./cli-args.js";
 import { buildDemoToken } from "./demo-token.js";
-import { auditEpoch, snapshotsMatchTerms } from "./engine/audit.js";
+import { auditEpoch, checkSchedule, snapshotsMatchTerms } from "./engine/audit.js";
+import { formatAda, gainPerExtraLeaf, pickLeaves } from "./engine/bounty.js";
 import type { ShardUtxo } from "./engine/builders.js";
 import {
   addressFromBech32,
@@ -36,9 +38,11 @@ import {
   allocationsFromJson,
   allocationsToJson,
   buildEpoch,
+  checkAgainstCampaign,
   type Epoch,
   epochFromJson,
   epochToJson,
+  extraShards,
   type SnapshotFile,
   snapshotsFromJson,
   verifyEpoch,
@@ -51,9 +55,26 @@ import {
   snapshotFileToJson,
   splitRewardable,
 } from "./engine/snapshots.js";
-import { type Terms, termsFromJson, termsHash, termsToJson } from "./engine/terms.js";
+import {
+  epochLengthOf,
+  minLeafOf,
+  minRewardOf,
+  type Terms,
+  termsFromJson,
+  termsHash,
+  termsToJson,
+} from "./engine/terms.js";
 import { readVestingPosition, type VestingPosition } from "./engine/vesting.js";
-import { describeRound, epochFiles, keeperRound, pauseAfter } from "./keeper.js";
+import {
+  DEFAULT_BATCH,
+  describeEarnings,
+  describeRound,
+  epochFiles,
+  keeperRound,
+  pauseAfter,
+  roundEarnings,
+  roundFailed,
+} from "./keeper.js";
 import {
   type ChainProvider,
   createEngineFromEnv,
@@ -72,6 +93,7 @@ import {
   saveDeployment,
   saveEngineDeployment,
   topupOnDevnet,
+  waitForClaim,
   waitForTx,
   waitUntil,
 } from "./node.js";
@@ -100,17 +122,21 @@ Engine:
   campaign-create --budget N [--reward lovelace|POLICY.NAME] [--window DUR]
                 [--vest DUR] [--grace DUR] [--deadline WHEN] [--operator CRED] [--owner ADDR]
                 (--terms FILE | --asset POLICY.NAME [--name TEXT] [--exclude CRED]...
-                                           [--epoch DUR] [--snapshots DUR])
-  top-up <campaign> <amount>
+                                           [--epoch DUR] [--snapshots DUR] [--min-reward N])
+                [--bounty LOVELACE|auto --bounty-budget LOVELACE [--bounty-batch N] [--allow-low-bounty]]
+  top-up <campaign> <amount> [--bounty LOVELACE]
+                                           add to the budget (0 for none), to the bounties, or to both
   allocate <snapshots.json> [--budget N] [--out FILE] [--terms FILE]
   epoch-post <campaign> <allocations.json> [--ttl DUR] [--max-leaves N]
   claim <epoch-file> [--for ADDR|CRED] [--batch N]
-  keeper [epoch-file|folder]... [--every DUR] [--batch N] [--once] [--dry-run]
+  keeper [epoch-file|folder]... [--every DUR] [--batch N] [--min-net LOVELACE|any] [--once] [--dry-run]
                                            claim for every beneficiary, in rounds over the epoch
                                            files (default: all in epochs/), pausing DUR between
                                            rounds (default 5m), or less when a window closes
                                            sooner. --once: a single round. --dry-run: a single
-                                           round that claims nothing and says where each file stands
+                                           round that claims nothing and says where each file stands.
+                                           --min-net: skip and report a claim that would net less
+                                           (bounty, less fee and ada put into vesting outputs)
   veto <campaign> <epoch> [--shard I] [--as owner|guardian]
                                            every pending shard of the epoch, in one transaction
   reclaim <campaign> [--epoch N]           every expired shard, up to 16 per transaction
@@ -126,6 +152,26 @@ Engine:
   existing terms file, else --asset and the options after it build one.
   verify-epoch --snapshots recomputes the epoch from those snapshots under those
   terms (default terms/<hash>.json) and compares every leaf.
+  --min-reward N makes them terms of version 2: a holder whose share of an epoch is
+  below N (the reward's smallest unit) gets nothing, and the rest share the budget.
+  The campaign records the same N on chain, where smaller leaves earn no bounty.
+  --deadline must leave more than two windows: one to challenge an epoch, one to claim it.
+  verify-epoch also checks the campaign's minimum, the shards an epoch was cut into, and
+  that epochs are not posted faster than the terms' --epoch.
+
+  A bounty pays whoever submits the claims. A claim earns it by paying --bounty-batch
+  leaves of one shard (default 16) worth --min-reward or more, or the shard's last ones,
+  if one of them is worth that much. It is fixed for good;
+  --bounty-budget is what is set aside for it, and top-up --bounty adds more. The batch
+  is priced when the campaign is created: one that fits in no transaction is refused, and
+  so is a bounty that nets an operator less than 5 ada, unless --allow-low-bounty is
+  given. --bounty auto takes the lowest that does. Set --min-reward with a bounty: without
+  one, spreading a position over many wallets earns a share of a bounty for each.
+
+  The keeper goes for bounties first, full batches before others, in a random order, and
+  carries on when another operator is faster. By default it skips a claim that would lose
+  money when the campaign pays a bounty, and pays every recipient of one that does not.
+  --batch is the most leaves in one transaction (default 16, or the bounty's batch).
 
 Snapshots and the demo token:
   snapshot (--asset POLICY.NAME [--exclude CRED]... | --terms FILE) [--out FILE] [--allow-empty]
@@ -469,6 +515,11 @@ async function campaignCreate(args: string[]): Promise<void> {
       exclude: { type: "string", multiple: true },
       epoch: { type: "string" },
       snapshots: { type: "string" },
+      "min-reward": { type: "string" },
+      bounty: { type: "string" },
+      "bounty-batch": { type: "string" },
+      "bounty-budget": { type: "string" },
+      "allow-low-bounty": { type: "boolean", default: false },
     },
   });
 
@@ -479,11 +530,14 @@ async function campaignCreate(args: string[]): Promise<void> {
   if (building === (values.terms !== undefined)) {
     throw new Error(
       "Give the campaign's terms: --terms FILE, or --asset POLICY.NAME [--name TEXT] " +
-        "[--exclude CRED]... [--epoch DUR] [--snapshots DUR] (one of the two)",
+        "[--exclude CRED]... [--epoch DUR] [--snapshots DUR] [--min-reward N] (one of the two)",
     );
   }
-  if (!building && [values.name, values.exclude, values.epoch, values.snapshots].some((v) => v !== undefined)) {
-    throw new Error("--name, --exclude, --epoch and --snapshots go with --asset; --terms FILE holds them already");
+  const details = [values.name, values.exclude, values.epoch, values.snapshots, values["min-reward"]];
+  if (!building && details.some((v) => v !== undefined)) {
+    throw new Error(
+      "--name, --exclude, --epoch, --snapshots and --min-reward go with --asset; --terms FILE holds them already",
+    );
   }
   const given = building ? undefined : readTermsFile(values.terms!);
   const terms =
@@ -494,26 +548,64 @@ async function campaignCreate(args: string[]): Promise<void> {
       ...(values.exclude !== undefined && { exclude: values.exclude }),
       ...(values.epoch !== undefined && { epoch: values.epoch }),
       ...(values.snapshots !== undefined && { snapshots: values.snapshots }),
+      ...(values["min-reward"] !== undefined && { minReward: values["min-reward"] }),
     });
   const budget = parseAmount(values.budget, "--budget");
+  if (values.bounty === undefined) {
+    if (values["bounty-batch"] !== undefined || values["bounty-budget"] !== undefined || values["allow-low-bounty"]) {
+      throw new Error("--bounty-batch, --bounty-budget and --allow-low-bounty go with --bounty LOVELACE|auto");
+    }
+  } else if (values["bounty-budget"] === undefined) {
+    throw new Error("--bounty needs --bounty-budget LOVELACE: what to set aside for bounties now (top-up --bounty adds more)");
+  }
+  const bountyBatch = values["bounty-batch"] === undefined ? DEFAULT_BATCH : parseIndex(values["bounty-batch"], "--bounty-batch");
+  const bountyBudget = values["bounty-budget"] === undefined ? 0n : parseAmount(values["bounty-budget"], "--bounty-budget");
+  const bountyGiven =
+    values.bounty === undefined || values.bounty === "auto" ? undefined : parseAmount(values.bounty, "--bounty");
 
   const { engine, provider, address } = await connect();
   if (await topupOnDevnet(provider, address, "10000")) {
     console.log(`Funded ${address.slice(0, 20)}… from the devnet faucet.`);
   }
-  const published = publishTerms(terms);
   const now = await engine.now();
-  const { built, campaignId } = await engine.createCampaign({
-    owner: values.owner ?? address,
-    operator: values.operator === undefined ? paymentCredentialOf(address) : parseCredential(values.operator),
-    reward: parseReward(values.reward),
-    terms: published.hash,
-    budget,
+  const owner = values.owner ?? address;
+  const reward = parseReward(values.reward);
+  const schedule = {
     window: parseDuration(values.window),
     vestDuration: parseDuration(values.vest),
     recoveryGrace: parseDuration(values.grace),
     claimDeadline: parseWhen(values.deadline, now),
+  };
+  // Price a full batch, so that --bounty auto has its figure and the output can say what it costs.
+  const minReward = minRewardOf(terms);
+  const quote =
+    values.bounty === undefined || bountyGiven === 0n
+      ? undefined
+      : await engine.quoteClaim(
+          { id: "00".repeat(28), owner: addressFromBech32(owner), rewardPolicy: reward.policyId, rewardName: reward.assetName, ...schedule },
+          bountyBatch,
+          minReward,
+        );
+  // A batch that fits in no transaction has no quote; the builder refuses it and says what does fit.
+  const bountyAmount = bountyGiven ?? quote?.required ?? 1n;
+  const published = publishTerms(terms);
+  const { built, campaignId } = await engine.createCampaign({
+    owner,
+    operator: values.operator === undefined ? paymentCredentialOf(address) : parseCredential(values.operator),
+    reward,
+    terms: published.hash,
+    budget,
+    ...schedule,
     now,
+    minReward,
+    ...(values.bounty !== undefined && {
+      bounty: {
+        amount: bountyAmount,
+        batch: bountyBatch,
+        budget: bountyBudget,
+        allowLow: values["allow-low-bounty"],
+      },
+    }),
   });
   const txHash = await submit(built, provider, address);
   console.log(`Campaign created: ${campaignId}`);
@@ -524,13 +616,32 @@ async function campaignCreate(args: string[]): Promise<void> {
   if (given !== undefined && given.text !== published.text) {
     console.log(`    ${values.terms} was rewritten in canonical form; the hash is of ${published.path}`);
   }
+  if (quote !== undefined) {
+    console.log(`  bounty: ${formatAda(bountyAmount)} ada for every ${bountyBatch} leaves of a shard, or its last ones`);
+    console.log(
+      `    a full batch costs an operator up to ${formatAda(quote.fee)} ada in fees and ` +
+        `${formatAda(quote.vestingAda)} in vesting outputs, and nets at least ` +
+        `${formatAda(bountyAmount - quote.fee - quote.vestingAda)}`,
+    );
+    console.log(`    ${formatAda(bountyBudget)} ada set aside: ${bountyBudget / bountyAmount} bounties`);
+    console.log(
+      `    splitting a position can gain about ${formatAda(gainPerExtraLeaf(bountyAmount, bountyBatch, quote.fee))} ada ` +
+        `for each extra leaf; ${minReward > 0n ? `each must be worth at least ${minReward}` : "WARNING: these terms set no minimum reward, so nothing limits it (--min-reward)"}`,
+    );
+  }
 }
 
 async function topUpCommand(args: string[]): Promise<void> {
-  const [id, amount] = args;
-  if (id === undefined) throw new Error("usage: top-up <campaign> <amount>");
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: { bounty: { type: "string" } },
+  });
+  const [id, amount] = positionals;
+  if (id === undefined) throw new Error("usage: top-up <campaign> <amount> [--bounty LOVELACE]");
+  const bountyAmount = values.bounty === undefined ? 0n : parseAmount(values.bounty, "--bounty");
   const { engine, provider, address } = await connect();
-  const built = await engine.topUp(id, parseAmount(amount, "amount"));
+  const built = await engine.topUp(id, parseAmount(amount, "amount"), { bountyAmount });
   console.log(`Topped up.\n  tx: ${await submit(built, provider, address)}`);
 }
 
@@ -548,13 +659,33 @@ function allocateCommand(args: string[]): void {
   if (file === undefined) throw new Error("usage: allocate <snapshots.json> [--budget N] [--out FILE] [--terms FILE]");
   const input = snapshotsFromJson(readFileSync(file, "utf-8"));
   // Under a campaign's terms, the snapshots must be of its asset and exclude
-  // exactly whom it excludes.
-  if (values.terms !== undefined) requireSnapshotsMatch(input, readTermsFile(values.terms).terms, file);
+  // exactly whom it excludes, and the terms' minimum reward applies.
+  const terms = values.terms === undefined ? undefined : readTermsFile(values.terms).terms;
+  if (terms !== undefined) requireSnapshotsMatch(input, terms, file);
+  const minReward = terms === undefined ? 0n : minRewardOf(terms);
   const budget = values.budget === undefined ? input.budget : parseAmount(values.budget, "--budget");
   if (budget === undefined) throw new Error("Give the epoch budget: --budget N, or `budget` in the file");
-  const result = allocate({ budget, start: input.start, end: input.end, snapshots: input.snapshots, exclude: input.exclude });
+  const result = allocate({
+    budget,
+    start: input.start,
+    end: input.end,
+    snapshots: input.snapshots,
+    exclude: input.exclude,
+    minReward,
+  });
+  // Written even when it is empty, so that an earlier epoch's file is not posted in its place.
   writeFileSync(values.out, `${allocationsToJson({ ...result, period: { start: input.start, end: input.end } })}\n`);
-  console.log(`Allocated ${budget} over ${result.allocations.length} beneficiaries.`);
+  if (result.allocations.length === 0) {
+    console.log(
+      `Nobody reaches the minimum reward of ${minReward}: there is nothing to post for this epoch, ` +
+        "and its budget stays in the campaign.",
+    );
+  } else {
+    console.log(`Allocated ${budget} over ${result.allocations.length} beneficiaries.`);
+  }
+  if (result.belowMinimum > 0) {
+    console.log(`  ${result.belowMinimum} holder(s) below the minimum reward of ${minReward} get nothing`);
+  }
   console.log(`  qualifying balance-days: ${result.balanceDays}`);
   console.log(`  written to ${values.out}`);
 }
@@ -572,6 +703,20 @@ async function epochPost(args: string[]): Promise<void> {
   const { engine, provider, address } = await connect();
   const campaign = await engine.requireCampaign(id);
   const read = allocationsFromJson(readFileSync(file, "utf-8"));
+  if (read.allocations.length === 0) throw new Error(`${file} allocates nothing: there is no epoch to post`);
+  // The terms, when they are here, must set the minimum the campaign records.
+  const terms = localTerms(campaign.datum.terms)?.terms;
+  const { minLeaf } = campaign.datum;
+  if (terms !== undefined && minLeafOf(terms) !== minLeaf) {
+    throw new Error(
+      `The campaign records a minimum leaf of ${minLeaf}, but its terms set ${minLeafOf(terms)}: ` +
+        "nothing it pays can follow both. Close it and create it again",
+    );
+  }
+  const small = read.allocations.filter((a) => a.amount < minLeaf).length;
+  if (small > 0) {
+    throw new Error(`${small} reward(s) in ${file} are below the campaign's minimum of ${minLeaf}: run allocate with --terms`);
+  }
   const epoch = buildEpoch({
     campaign: id,
     epoch: campaign.datum.nextEpoch,
@@ -581,8 +726,8 @@ async function epochPost(args: string[]): Promise<void> {
     ...(read.balanceDays !== undefined && { balanceDays: read.balanceDays }),
     ...(values["max-leaves"] !== undefined && { maxLeaves: parseIndex(values["max-leaves"], "--max-leaves") }),
   });
-  const check = verifyEpoch(epoch);
-  if (!check.ok) throw new Error(`The epoch does not check out:\n  ${check.problems.join("\n  ")}`);
+  const problems = [...verifyEpoch(epoch).problems, ...checkAgainstCampaign(epoch, campaign.datum).problems];
+  if (problems.length > 0) throw new Error(`The epoch does not check out:\n  ${problems.join("\n  ")}`);
 
   // Write the epoch file first: once the roots are on chain, claimants need it.
   const path = epochPath(id, epoch.epoch);
@@ -602,12 +747,12 @@ async function claimCommand(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
-    options: { for: { type: "string" }, batch: { type: "string", default: "16" } },
+    options: { for: { type: "string" }, batch: { type: "string" } },
   });
   const [file] = positionals;
   if (file === undefined) throw new Error("usage: claim <epoch-file> [--for ADDR|CRED] [--batch N]");
-  const batch = parseIndex(values.batch, "--batch");
-  if (batch < 1) throw new Error("--batch must be at least 1");
+  const given = values.batch === undefined ? undefined : parseIndex(values.batch, "--batch");
+  if (given !== undefined && given < 1) throw new Error("--batch must be at least 1");
   const epoch = readEpochFile(file);
   const beneficiary = values.for === undefined ? undefined : parseCredential(values.for);
   const { engine, provider, address } = await connect();
@@ -618,11 +763,16 @@ async function claimCommand(args: string[]): Promise<void> {
   for (;;) {
     const [next] = await engine.claimable(epoch, beneficiary);
     if (next === undefined) break;
-    const items = next.items.slice(0, batch);
-    const built = await engine.claim([{ shard: next.shard, items }]);
+    const { datum } = next.shard;
+    // The bounty's batch when it pays one; small leaves take claims of their own here.
+    const items = pickLeaves(datum, next.items, given ?? (datum.bounty > 0n ? datum.bountyBatch : DEFAULT_BATCH));
+    const claims = [{ shard: next.shard, items }];
+    const built = await engine.claim(claims);
+    const earnings = engine.earnings(built, claims);
     const txHash = await submit(built, provider, address, engine.engine.address);
     paid += items.length;
     console.log(`Claimed ${items.length} leaf(s) of shard ${next.shard.datum.shard} into vesting.\n  tx: ${txHash}`);
+    if (next.shard.datum.bounty > 0n) console.log(`  ${describeEarnings(earnings)}`);
   }
   console.log(paid === 0 ? "Nothing to claim right now." : `Done: ${paid} leaf(s) claimed.`);
 }
@@ -630,7 +780,8 @@ async function claimCommand(args: string[]): Promise<void> {
 /**
  * Claim for everyone, round after round. Each round reads the epoch files
  * again, so a new epoch needs no restart, and claims every leaf that is open.
- * It prints each claim, and what is left whenever that changes.
+ * It prints each claim and what it earned, and what is left whenever that
+ * changes.
  */
 async function keeperCommand(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({
@@ -638,7 +789,8 @@ async function keeperCommand(args: string[]): Promise<void> {
     allowPositionals: true,
     options: {
       every: { type: "string", default: "5m" },
-      batch: { type: "string", default: "16" },
+      batch: { type: "string" },
+      "min-net": { type: "string" },
       once: { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
     },
@@ -648,8 +800,9 @@ async function keeperCommand(args: string[]): Promise<void> {
   const every = parseDuration(values.every);
   // A timer cannot wait much longer than 24 days, and a keeper should not.
   if (every < 1000 || every > 86_400_000) throw new Error("--every must be between 1s and 1d");
-  const batch = parseIndex(values.batch, "--batch");
-  if (batch < 1) throw new Error("--batch must be at least 1");
+  const batch = values.batch === undefined ? undefined : parseIndex(values.batch, "--batch");
+  if (batch !== undefined && batch < 1) throw new Error("--batch must be at least 1");
+  const minNet = values["min-net"] === undefined ? undefined : parseMinNet(values["min-net"]);
   const dryRun = values["dry-run"];
   const once = values.once || dryRun;
   const { engine, provider, address } = await connect();
@@ -659,8 +812,17 @@ async function keeperCommand(args: string[]): Promise<void> {
     dryRun
       ? `Dry run over ${paths.join(", ")}: nothing is submitted.`
       : `Keeper over ${paths.join(", ")}: ${once ? "one round" : `${values.every} between rounds`}, ` +
-          `up to ${batch} leaf(s) per transaction, paid for by ${address}.`,
+          `up to ${batch ?? `${DEFAULT_BATCH} (or a bounty's batch)`} leaf(s) per transaction, paid for by ${address}.`,
   );
+  if (!dryRun) {
+    say(
+      minNet === "any"
+        ? "Every recipient is paid, whatever a claim costs."
+        : minNet !== undefined
+          ? `A claim that would net less than ${formatAda(minNet)} ada is skipped.`
+          : "Where a campaign pays a bounty, a claim that would lose money is skipped; the others are paid regardless.",
+    );
+  }
   let last: string | undefined;
   for (;;) {
     let pause = every;
@@ -670,14 +832,34 @@ async function keeperCommand(args: string[]): Promise<void> {
       const { files, problems } = epochFiles(given || existsSync(EPOCHS_DIR) ? paths : []);
       const report = await keeperRound(files, {
         engine,
-        submit: (built) => submit(built, provider, address, engine.engine.address),
-        batch,
+        submit: async (built, claims) => {
+          await built.sign();
+          await built.submit();
+          // Other operators may be at the same shards: know at once when one of them was first.
+          await waitForClaim(provider, built.txHash, {
+            engine: engine.engine.address,
+            payer: address,
+            spent: claims.map((c) => ({ txHash: c.shard.utxo.txHash, outputIndex: c.shard.utxo.outputIndex })),
+          });
+          return built.txHash;
+        },
+        ...(batch !== undefined && { batch }),
+        ...(minNet !== undefined && { minNet }),
         dryRun,
-        onClaim: (c) => say(`${c.path}: claimed ${c.leaves} leaf(s) of shard ${c.shard} into vesting, tx ${c.txHash}`),
+        pause: () => sleep(2000),
+        onClaim: (c) => {
+          say(`${c.path}: claimed ${c.leaves} leaf(s) of shard ${c.shard} into vesting, tx ${c.txHash}`);
+          if (c.earnings !== undefined) say(`  ${describeEarnings(c.earnings)}`);
+        },
+        onLost: (l) => say(`${l.path}: shard ${l.shard} went to another operator first; reading it again`),
       });
       if (report.claims.length > 0) {
         const leaves = report.claims.reduce((n, c) => n + c.leaves, 0);
-        say(`${leaves} leaf(s) claimed in ${report.claims.length} transaction(s).`);
+        const earned = roundEarnings(report);
+        say(
+          `${leaves} leaf(s) claimed in ${report.claims.length} transaction(s)` +
+            `${earned === undefined ? "" : `: ${describeEarnings(earned)}`}.`,
+        );
       }
       const left = [...problems.map((p) => `${p.path}: not read: ${p.problem}`), ...describeRound(report)];
       const idle = files.length === 0 ? "No epoch files yet." : "Nothing to claim: every leaf in these files is paid.";
@@ -687,10 +869,9 @@ async function keeperCommand(args: string[]): Promise<void> {
       last = lines.join("\n");
       pause = pauseAfter(report, Date.now(), every);
       // What a single round answers for: a path or the chain not read, a claim
-      // that failed, a root that is not the file's, a leaf left open.
-      failed =
-        problems.length > 0 ||
-        report.files.some((f) => f.errors.length > 0 || f.mismatched.length > 0 || (!dryRun && f.open.length > 0));
+      // that failed, a root that is not the file's, a leaf left open for no
+      // other reason than earning too little or a race.
+      failed = problems.length > 0 || roundFailed(dryRun ? { ...report, files: report.files.map((f) => ({ ...f, open: [] })) } : report);
     } catch (err) {
       // The chain could not be read. The next round asks again.
       failed = true;
@@ -798,6 +979,9 @@ async function closeCommand(args: string[]): Promise<void> {
   const txHash = await submit(await engine.close(id), provider, address);
   const owner = addressToBech32(campaign.datum.owner, engine.builder.network.networkId);
   console.log(`Closed campaign ${id}; its unallocated ${campaign.datum.budget} went back to ${owner}.`);
+  if (campaign.datum.bountyBudget > 0n) {
+    console.log(`  with it, ${formatAda(campaign.datum.bountyBudget)} ada set aside for bounties`);
+  }
   console.log(`  tx: ${txHash}`);
 }
 
@@ -860,13 +1044,60 @@ async function verifyEpochCommand(args: string[]): Promise<void> {
   }
   if (onChain.length === 0) console.log("No live shard of this epoch on chain (vetoed or reclaimed).");
 
+  // The leaves and shards against the campaign's own rules, and the campaign
+  // and its schedule against its terms.
+  let rulesKept = true;
+  const campaign = await engine.campaign(epoch.campaign);
+  const rules = onChain[0]?.datum ?? campaign?.datum;
+  if (rules !== undefined) {
+    const against = checkAgainstCampaign(epoch, rules);
+    if (against.problems.length > 0) {
+      rulesKept = false;
+      console.log("The epoch breaks the campaign's rules:");
+      for (const problem of against.problems) console.log(`  ${problem}`);
+      for (const s of against.shards) wrong.add(s);
+    }
+    const extra = extraShards(epoch.shards.map((s) => s.leaves.length));
+    if (extra > 0 && rules.bounty === 0n) {
+      console.log(`Note: ${extra} shard(s) more than the leaves need (harmless: this campaign pays no bounty).`);
+    }
+  }
+  const committedTo = campaign?.datum.terms ?? epoch.terms;
+  const known =
+    committedTo === undefined
+      ? undefined
+      : termsText !== undefined && termsHash(termsText) === committedTo
+        ? termsFromJson(termsText)
+        : localTerms(committedTo)?.terms;
+  if (known === undefined) {
+    console.log("The campaign's terms are not here, so its minimum and its schedule were not checked against them.");
+  } else {
+    // The campaign's own fault, not this epoch's: it fails the check, but there is nothing to veto.
+    if (rules !== undefined && rules.minLeaf !== minLeafOf(known)) {
+      rulesKept = false;
+      console.log(`MINIMUM MISMATCH: the campaign records a minimum leaf of ${rules.minLeaf}, its terms ${minLeafOf(known)}.`);
+    }
+    const length = epochLengthOf(known);
+    const opened = (await engine.shards(epoch.campaign)).map((s) => ({
+      epoch: s.datum.epoch,
+      claimableAt: s.datum.claimableAt,
+    }));
+    const early = length === undefined ? [] : checkSchedule({ epoch, length, opened });
+    // Only a bounty makes many small epochs pay, so without one this is a note.
+    const matters = (rules?.bounty ?? 0n) > 0n;
+    for (const problem of early) console.log(`${matters ? "OFF SCHEDULE" : "Note"}: ${problem}.`);
+    if (early.length > 0 && matters) {
+      rulesKept = false;
+      for (const shard of onChain) wrong.add(shard.datum.shard);
+    }
+  }
+
   // The amounts, against the terms the campaign commits to. Inputs that do not
   // fit together (another terms file, snapshots of another asset) give no
   // verdict on the epoch, so they fail the check but never veto.
   let inputsFit = true;
   let amountsFollow = true;
   if (snapshots !== undefined) {
-    const campaign = await engine.campaign(epoch.campaign);
     const committed = campaign?.datum.terms ?? epoch.terms;
     if (committed === undefined) {
       throw new Error("The campaign is closed and the epoch file records no terms: nothing to check the amounts against");
@@ -899,7 +1130,7 @@ async function verifyEpochCommand(args: string[]): Promise<void> {
     if (pending.length < found.length) console.log(`${found.length - pending.length} wrong shard(s) are past their window.`);
     await vetoShards(engine, provider, address, pending, by);
   }
-  if (!check.ok || bad.length > 0 || !inputsFit || !amountsFollow) {
+  if (!check.ok || bad.length > 0 || !inputsFit || !amountsFollow || !rulesKept) {
     process.exitCode = 1;
   } else if (snapshots === undefined) {
     console.log("Every root matches the published leaves.");

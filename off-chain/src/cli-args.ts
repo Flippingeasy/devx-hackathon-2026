@@ -1,18 +1,16 @@
 import { type Credential, paymentCredentialOf } from "./engine/data.js";
 import type { RewardAsset } from "./engine/builders.js";
 import { assetText } from "./engine/snapshots.js";
-import type { Terms } from "./engine/terms.js";
+import { type Terms, UNIT_MS } from "./engine/terms.js";
 
 // Parsers for the CLI's arguments (./cli.ts). Kept apart from the CLI so they
 // can be tested without running it.
-
-const UNITS: Record<string, number> = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 };
 
 /** A duration: ms, or a number with ms|s|m|h|d (90s, 1h, 30d). */
 export function parseDuration(text: string): number {
   const match = /^(\d+)(ms|s|m|h|d)?$/.exec(text.trim());
   if (!match) throw new Error(`Not a duration: ${text} (e.g. 90s, 1h, 30d)`);
-  return Number(match[1]) * UNITS[match[2] ?? "ms"]!;
+  return Number(match[1]) * UNIT_MS[(match[2] ?? "ms") as keyof typeof UNIT_MS];
 }
 
 /** A point in time: POSIX ms, an ISO date, or +DURATION from `now`. */
@@ -83,7 +81,8 @@ export function readableAssetName(hex: string): string | undefined {
 /**
  * Campaign terms from command-line options: `--asset POLICY.NAME` (hex),
  * `--name TEXT` (default "Holders of <asset name>"), `--exclude CRED`
- * (repeatable), `--epoch DUR` and `--snapshots DUR` (informational).
+ * (repeatable), `--epoch DUR` and `--snapshots DUR` (informational), and
+ * `--min-reward N`, which makes them version 2.
  */
 export function termsFromOptions(options: {
   asset: string;
@@ -91,14 +90,17 @@ export function termsFromOptions(options: {
   exclude?: string[];
   epoch?: string;
   snapshots?: string;
+  minReward?: string;
 }): Terms {
   const asset = parseAsset(options.asset);
   // A typo fails here, before anything is published.
   if (options.epoch !== undefined) parseDuration(options.epoch);
   if (options.snapshots !== undefined) parseDuration(options.snapshots);
+  const minReward = options.minReward === undefined ? undefined : parseAmount(options.minReward, "--min-reward");
+  if (minReward === 0n) throw new Error("--min-reward must be at least 1; leave it out for no minimum");
   const name = options.name ?? `Holders of ${readableAssetName(asset.assetName) ?? assetText(asset)}`;
   return {
-    version: 1,
+    ...(minReward === undefined ? { version: 1 } : { version: 2, minReward }),
     name,
     asset: assetText(asset),
     exclude: (options.exclude ?? []).map(parseCredential),
@@ -112,6 +114,14 @@ export function termsFromOptions(options: {
 export function parseAmount(text: string | undefined, what: string): bigint {
   if (text === undefined || !/^\d+$/.test(text.trim())) throw new Error(`${what} must be a whole number`);
   return BigInt(text.trim());
+}
+
+/** The least a claim must net: lovelace, negative to accept a loss, or "any" to pay whatever it costs. */
+export function parseMinNet(text: string): bigint | "any" {
+  const trimmed = text.trim();
+  if (trimmed === "any") return "any";
+  if (!/^-?\d+$/.test(trimmed)) throw new Error('--min-net must be a whole number of lovelace, or "any"');
+  return BigInt(trimmed);
 }
 
 /** A whole, non-negative number that fits a JS number (an index or a count). */

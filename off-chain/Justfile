@@ -68,18 +68,25 @@ deploy-ref *args: _install
 # --deadline WHEN (POSIX ms, ISO date or +DUR) --operator CRED --owner ADDR.
 # The campaign commits to its terms, one of: --terms FILE, or --asset
 # POLICY.NAME (whose holders qualify) with --name TEXT, --exclude CRED
-# (repeatable), --epoch DUR, --snapshots DUR. The terms are written to
+# (repeatable), --epoch DUR, --snapshots DUR, --min-reward N (no reward below
+# N; the campaign records it too). The terms are written to
 # terms/<hash>.json, to publish, and the hash goes on chain.
+# To pay whoever submits the claims: --bounty LOVELACE|auto --bounty-budget
+# LOVELACE, with --bounty-batch N (default 16 leaves). One that nets an
+# operator less than 5 ada needs --allow-low-bounty; auto takes the lowest
+# that does. See ../spec/operator-bounty.md.
 campaign-create *args: _install
     npx tsx src/cli.ts campaign-create {{args}}
 
-# Add <amount> to a campaign's budget (pays the deposit fee on it).
-top-up campaign amount: _install
-    npx tsx src/cli.ts top-up {{campaign}} {{amount}}
+# Add <amount> to a campaign's budget (pays the deposit fee on it; 0 for
+# none). Option: --bounty LOVELACE, to add to its bounties (no fee).
+top-up campaign amount *args: _install
+    npx tsx src/cli.ts top-up {{campaign}} {{amount}} {{args}}
 
 # Split an epoch budget pro-rata to balance × time from a snapshots file and
 # write the allocations. Options: --budget N --out FILE --terms FILE (refuse
-# snapshots of another asset, or with other exclusions, than the terms').
+# snapshots of another asset, or with other exclusions, than the terms', and
+# apply their minimum reward).
 allocate snapshots *args: _install
     npx tsx src/cli.ts allocate {{snapshots}} {{args}}
 
@@ -90,16 +97,21 @@ epoch-post campaign allocations *args: _install
     npx tsx src/cli.ts epoch-post {{campaign}} {{allocations}} {{args}}
 
 # Claim every unclaimed leaf of an epoch file into vesting, in batches.
-# Options: --for ADDR|CRED (only that beneficiary's) --batch N (default 16).
+# Options: --for ADDR|CRED (only that beneficiary's) --batch N (default 16, or
+# the bounty's batch).
 claim epoch *args: _install
     npx tsx src/cli.ts claim {{epoch}} {{args}}
 
 # Keep every reward paid: round after round, claim each unclaimed leaf of the
 # epoch files given (default: all under epochs/) into vesting once its window
 # has closed. Options: --every DUR (the pause between rounds, default 5m; a
-# round starts sooner when a window closes) --batch N (default 16) --once (a
-# single round) --dry-run (a single round that claims nothing and says where
-# each file stands).
+# round starts sooner when a window closes) --batch N (default 16, or the
+# bounty's batch) --min-net LOVELACE|any (skip and report a claim that would
+# net less; default: lose no money where there is a bounty, and pay everyone
+# where there is none) --once (a single round) --dry-run (a single round that
+# claims nothing and says where each file stands). Several operators may run
+# one over the same files: shards that pay a bounty are tried in a random
+# order, and losing one to somebody else is no error.
 keeper *args: _install
     npx tsx src/cli.ts keeper {{args}}
 
@@ -121,7 +133,9 @@ close campaign: _install
 # The watcher: recompute every root of an epoch file and compare it with the
 # chain; with --snapshots FILE, also recompute every amount from those
 # snapshots under the campaign's terms (--terms FILE, default
-# terms/<hash>.json) and compare each leaf. Exits non-zero on any mismatch.
+# terms/<hash>.json) and compare each leaf. Also checks the epoch against the
+# campaign's minimum leaf, its shards, and its terms' epoch length. Exits
+# non-zero on any mismatch.
 # Options: --veto (veto wrong shards still in their window) --as owner|guardian.
 verify-epoch epoch *args: _install
     npx tsx src/cli.ts verify-epoch {{epoch}} {{args}}

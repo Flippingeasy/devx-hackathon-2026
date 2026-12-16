@@ -353,6 +353,57 @@ export async function waitForTx(
   throw new Error(`tx ${txHash} was not confirmed in time`);
 }
 
+/** A claim that will never land, because another transaction spent its shard first. */
+export class ShardSpent extends Error {
+  constructor(txHash: string) {
+    super(`tx ${txHash} cannot land: another transaction spent its shard first`);
+    this.name = "ShardSpent";
+  }
+}
+
+/**
+ * Wait until a submitted claim is on chain, as `waitForTx` does, when other
+ * operators may be claiming from the same shards: `spent` are the shard
+ * outputs the claim spends, at the engine's address `engine`. Two things
+ * differ. A claim that landed counts as seen even if someone has already spent
+ * the shard output it made. And once a shard output is gone and the claim is
+ * still unknown after a few more reads, it throws `ShardSpent` rather than wait
+ * out the time.
+ */
+export async function waitForClaim(
+  provider: Pick<ChainProvider, "fetchUTxOs" | "fetchAddressUTxOs">,
+  txHash: string,
+  options: { engine: string; payer: string; spent: OutRef[]; timeoutMs?: number; everyMs?: number },
+): Promise<void> {
+  const { engine, payer, spent, timeoutMs = 180_000, everyMs = 2000 } = options;
+  const deadline = Date.now() + timeoutMs;
+  let missing = 0;
+  while (Date.now() < deadline) {
+    const landed = await provider.fetchUTxOs(txHash).then(
+      (outputs) => outputs.length > 0,
+      () => false, // not indexed yet
+    );
+    try {
+      const atEngine = await provider.fetchAddressUTxOs(engine);
+      const left = spent.some((ref) =>
+        atEngine.some((u) => u.input.txHash === ref.txHash && u.input.outputIndex === ref.outputIndex),
+      );
+      if (landed && !left && (await provider.fetchAddressUTxOs(payer)).some((u) => u.input.txHash === txHash)) return;
+      if (!landed && !left) {
+        missing += 1;
+        if (missing >= 5) throw new ShardSpent(txHash);
+      } else {
+        missing = 0;
+      }
+    } catch (err) {
+      if (err instanceof ShardSpent) throw err;
+      // not answered: ask again
+    }
+    await new Promise((r) => setTimeout(r, everyMs));
+  }
+  throw new Error(`tx ${txHash} was not confirmed in time`);
+}
+
 /**
  * Wait until the chain (its latest block) reaches `time` (POSIX ms), so a
  * validity range starting there is accepted.

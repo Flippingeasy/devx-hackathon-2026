@@ -12,6 +12,7 @@ import {
   engineDatumFromCbor,
   engineDatumFromData,
   engineDatumToData,
+  feeTagToData,
   type EngineParams,
   fromCbor,
   type MintAction,
@@ -63,6 +64,10 @@ const CAMPAIGN: CampaignDatum = {
   recoveryGrace: 604_800_000,
   claimDeadline: 1_900_000_000_000,
   nextEpoch: 7,
+  bounty: 27_500_000n,
+  bountyBatch: 16,
+  bountyBudget: U64_MAX,
+  minLeaf: 2_000_000n,
 };
 
 const SHARD: ShardDatum = {
@@ -82,6 +87,10 @@ const SHARD: ShardDatum = {
   vestStart: 1_800_000_000_000,
   vestEnd: 1_800_086_400_000,
   recoveryTime: 1_800_691_200_000,
+  bounty: CAMPAIGN.bounty,
+  bountyBatch: CAMPAIGN.bountyBatch,
+  bountyLeft: 3_520_000_000n,
+  minLeaf: CAMPAIGN.minLeaf,
 };
 
 const PROOF = [
@@ -98,7 +107,8 @@ const SPEND_ACTIONS: SpendAction[] = [
       { root: "43".repeat(32), total: U64_MAX, leaves: 2048 },
     ],
   },
-  { type: "TopUp", contIx: 0, amount: 123_456_789n, feeIx: 1 },
+  { type: "TopUp", contIx: 0, amount: 123_456_789n, feeIx: 1, bountyAmount: 0n },
+  { type: "TopUp", contIx: 1, amount: 0n, feeIx: 0, bountyAmount: 987_654_321n },
   { type: "Close", outIx: 1 },
   {
     type: "Claim",
@@ -212,7 +222,7 @@ describe("engine Plutus Data", () => {
 
   it("uses the declaration-order constructor indices", () => {
     const indexOf = (json: PlutusJson) => Number((json as { constructor: bigint }).constructor);
-    expect(SPEND_ACTIONS.map((a) => indexOf(roundTrip(spendActionToData(a))))).toEqual([0, 1, 2, 3, 4, 5]);
+    expect(SPEND_ACTIONS.map((a) => indexOf(roundTrip(spendActionToData(a))))).toEqual([0, 1, 1, 2, 3, 4, 5]);
     expect(MINT_ACTIONS.map((a) => indexOf(roundTrip(mintActionToData(a))))).toEqual([0, 1, 2]);
     expect(indexOf(roundTrip(engineDatumToData({ type: "Campaign", campaign: CAMPAIGN })))).toBe(0);
     expect(indexOf(roundTrip(engineDatumToData({ type: "Shard", shard: SHARD })))).toBe(1);
@@ -302,5 +312,11 @@ describe("engine Plutus Data", () => {
     expect(() => engineDatumFromCbor(toCbor(engineDatumToData({ type: "Campaign", campaign: unsafe })))).toThrow(
       /safe integer/,
     );
+  });
+
+  it("encodes the fee tag as the validator pins it", () => {
+    // The CBOR in spec/campaign-engine.md, "Fee tag": engine e0…, output 7 of an all-zero transaction id.
+    const tag = feeTagToData("e0".repeat(28), { txHash: "00".repeat(32), outputIndex: 7 });
+    expect(toCbor(tag)).toBe(`d8799f581c${"e0".repeat(28)}d8799f5820${"00".repeat(32)}07ffff`);
   });
 });

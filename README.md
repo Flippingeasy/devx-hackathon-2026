@@ -54,7 +54,9 @@ round reads the epoch files it is given and claims every leaf whose window has
 closed, and the next starts after a pause, or sooner when a window it is
 waiting for closes. Recipients only withdraw. Whoever runs it pays the
 transaction fees, from a wallet at a key address, and the minimum ada of a
-vesting output whose reward does not cover it.
+vesting output whose reward does not cover it. A campaign can pay them back, and
+more, with a [bounty](spec/operator-bounty.md) for each full batch of claims;
+this is newer than the deployment on preprod and not part of it.
 
 What the validator guarantees, each with tests:
 
@@ -81,8 +83,11 @@ What the validator guarantees, each with tests:
 The limits are in the spec under
 [Limits and trust](spec/campaign-engine.md#limits-and-trust). In short: the
 operator is trusted to post correct roots, which is why the window and the veto
-exist; splitting a position across wallets earns nothing, but the reward rule
-cannot tell one person from many; and nothing here has been audited.
+exist; splitting a position across wallets changes its rewards by rounding
+only, but the reward rule cannot tell one person from many, and where a campaign
+pays operators a bounty, or the claimer covers a vesting output's minimum ada,
+splitting can gain a little, which a minimum reward limits; and nothing here has
+been audited.
 
 ## How it uses ContractsLibrary
 
@@ -183,7 +188,9 @@ just -f off-chain/Justfile report
   of its shards vetoed, a batch claimed, a vested reward partly withdrawn
   through the library's vesting contract, a double claim refused, a second
   epoch paid out in full by the keeper, and the rest reclaimed after the
-  deadline.
+  deadline. A second test pays bounties to keepers with wallets of their own,
+  checks their balances, lets two race for one shard, and submits the largest
+  claims that fit from full shards.
 
 ## Supply chain
 

@@ -12,6 +12,7 @@ import { SETTINGS_TOKEN_NAME, settingsDatumToData } from "@contracts-library/mes
 import { beforeAll, describe, expect, it } from "vitest";
 
 import { isClaimed } from "./bits.js";
+import { claimEarnings, TARGET_NET } from "./bounty.js";
 import {
   asShard,
   type BuildContext,
@@ -20,7 +21,10 @@ import {
   createCampaign,
   deployReferenceScript,
   depositFee,
+  largestBatch,
   postEpoch,
+  quoteClaim,
+  type QuoteTerms,
   readCampaign,
   readShard,
   reclaim,
@@ -34,6 +38,7 @@ import {
   addressToBech32,
   type Credential,
   type EngineParams,
+  feeTagToData,
   fromCbor,
   outRefFromData,
   protocolSettingsToData,
@@ -148,6 +153,12 @@ const tagOf = (out: { datum?: Utxo["datum"] }) =>
   out.datum?.type === "inline" ? outRefFromData(fromCbor(out.datum.data.content)) : undefined;
 const refOf = (u: Utxo) => ({ txHash: u.txHash, outputIndex: u.outputIndex });
 
+/** The datum of a fee output that answers for `payer`: it names this engine too. */
+const feeTag = (payer: Utxo) => ({
+  type: "inline",
+  data: { type: "CBOR", content: toCbor(feeTagToData(engine.hash, refOf(payer))) },
+});
+
 const REJECTED = { code: "EVALUATION_FAILED" };
 
 (bundled ? describe : describe.skip)("engine transactions against the validator", () => {
@@ -199,7 +210,7 @@ const REJECTED = { code: "EVALUATION_FAILED" };
     expect(outputLabelled(built, "fee").value[REWARD_UNIT]).toBe(10_000n);
     expect(outputLabelled(built, "fee").address).toBe(enterprise(FEES));
     // The fee answers for the seed.
-    expect(tagOf(outputLabelled(built, "fee"))).toEqual(refOf(seed));
+    expect(outputLabelled(built, "fee").datum).toEqual(feeTag(seed));
     expect(built.redeemers.map((r) => r.tag)).toEqual(["MINT"]);
   });
 
@@ -281,7 +292,7 @@ const REJECTED = { code: "EVALUATION_FAILED" };
     expect(afterTopUp.datum.budget).toBe(1_500_000n);
     expect(afterTopUp.utxo.value[REWARD_UNIT]).toBe(1_500_000n);
     expect(outputLabelled(topped, "fee").value[REWARD_UNIT]).toBe(5_000n);
-    expect(tagOf(outputLabelled(topped, "fee"))).toEqual(refOf(campaign.utxo));
+    expect(outputLabelled(topped, "fee").datum).toEqual(feeTag(campaign.utxo));
 
     // Post epoch 0: two shards; claims open one window after the upper bound.
     const epoch = epochOf(id, 0);
@@ -605,5 +616,355 @@ const REJECTED = { code: "EVALUATION_FAILED" };
     expect(posted.built.tx.length / 2).toBeLessThan(DEFAULT_PROTOCOL_PARAMETERS.maxTxSize);
     // Without the reference script the engine's bytes would be in every transaction.
     expect(created.built.tx.length).toBeLessThan((await newCampaign()).built.tx.length);
+  });
+
+  // --- Bounties ---------------------------------------------------------------
+
+  const ADA_OF = (n: number) => BigInt(Math.round(n * 1_000_000));
+  const OPERATOR_WALLET = enterprise(key("0f"));
+  /** Someone else's wallet, so that what a claim earns shows as its own change. */
+  const operatorCtx = () => ({
+    ...ctx,
+    payer: {
+      changeAddress: OPERATOR_WALLET,
+      utxos: [utxo(OPERATOR_WALLET, { lovelace: 500_000_000n }), utxo(OPERATOR_WALLET, { lovelace: 50_000_000n })],
+    },
+  });
+  /** What a built transaction changes in a wallet's lovelace. */
+  const delta = (built: BuiltTx, address: string) =>
+    built.outputs.filter((o) => o.address === address).reduce((acc, o) => acc + (o.value.lovelace ?? 0n), 0n) -
+    built.inputs.filter((i) => i.address === address).reduce((acc, i) => acc + (i.value.lovelace ?? 0n), 0n);
+
+  /** A campaign with a bounty of 8 ada for two leaves, and an epoch of five leaves in one shard. */
+  async function bountyCampaign(reward: typeof REWARD, budget: bigint, amount: (i: number) => bigint, minReward = 0n) {
+    const created = await createCampaign(ctx, {
+      settings,
+      owner: ownerAddress,
+      operator: OPERATOR,
+      reward,
+      terms: TERMS,
+      budget,
+      window: 10 * MINUTE,
+      vestDuration: DAY,
+      recoveryGrace: DAY,
+      claimDeadline: NOW + 30 * DAY,
+      now: NOW,
+      bounty: { amount: ADA_OF(8), batch: 2, budget: ADA_OF(20), allowLow: true },
+      minReward,
+    });
+    const campaign = readCampaign(outputLabelled(created.built, "campaign"), engine);
+    const epoch = buildEpoch({
+      campaign: created.campaignId,
+      epoch: 0,
+      allocations: [ALICE, BOB, CAROL, DAVE, ERIN].map((beneficiary, i) => ({ beneficiary, amount: amount(i) })),
+    });
+    return { built: created.built, campaign, epoch };
+  }
+
+  it.each([
+    { name: "a token", reward: REWARD, budget: 1_000_000n, amount: (i: number) => BigInt(1_000 * (i + 1)), unit: REWARD_UNIT },
+    { name: "ada", reward: ADA, budget: 50_000_000n, amount: (i: number) => BigInt(1_000_000 * (i + 1)), unit: "lovelace" },
+  ])("pays bounties beside $name as the reward, from creation to close", async ({ reward, budget, amount, unit }) => {
+    const isAda = unit === "lovelace";
+    const { built, campaign, epoch } = await bountyCampaign(reward, budget, amount);
+    expect(campaign.datum).toMatchObject({ budget, bounty: ADA_OF(8), bountyBatch: 2, bountyBudget: ADA_OF(20) });
+    // Both budgets are there, and the output's min-ada on top of them.
+    const tracked = (isAda ? budget : 0n) + ADA_OF(20);
+    const deposit = campaign.utxo.value.lovelace! - tracked;
+    expect(deposit).toBeGreaterThan(1_000_000n);
+    // The fee is 1% of the budget, and nothing for the bounties.
+    const fee = outputLabelled(built, "fee");
+    if (isAda) expect(fee.value.lovelace).toBeLessThan(2_000_000n);
+    else expect(fee.value[unit]).toBe(budget / 100n);
+
+    // Five leaves in batches of two need three bounties, 24 ada: 20 is too little.
+    await expect(postEpoch(ctx, { settings, campaign, shards: shardSpecs(epoch), now: NOW })).rejects.toThrow(
+      /need 24000000 lovelace for bounties, the bounty budget holds 20000000/,
+    );
+    // Topping up the bounties alone owes no fee and leaves the budget as it was.
+    const topped = await topUp(ctx, { settings, campaign, amount: 0n, bountyAmount: ADA_OF(10) });
+    expect(topped.outputs.some((o) => o.label === "fee")).toBe(false);
+    const afterTopUp = readCampaign(outputLabelled(topped, "campaign"), engine);
+    expect(afterTopUp.datum).toMatchObject({ budget, bountyBudget: ADA_OF(30) });
+    expect(afterTopUp.utxo.value.lovelace! - campaign.utxo.value.lovelace!).toBe(ADA_OF(10));
+    // Both at once: the fee is on the reward alone.
+    const both = await topUp(ctx, { settings, campaign, amount: 100_000n, bountyAmount: 1n });
+    expect(readCampaign(outputLabelled(both, "campaign"), engine).datum).toMatchObject({
+      budget: budget + 100_000n,
+      bountyBudget: ADA_OF(20) + 1n,
+    });
+    if (!isAda) expect(outputLabelled(both, "fee").value[unit]).toBe(1_000n);
+
+    const posted = await postEpoch(ctx, { settings, campaign: afterTopUp, shards: shardSpecs(epoch), now: NOW });
+    const afterPost = readCampaign(outputLabelled(posted.built, "campaign"), engine);
+    expect(afterPost.datum).toMatchObject({ budget: budget - epoch.total, bountyBudget: ADA_OF(6) });
+    expect(afterPost.utxo.value.lovelace).toBe((isAda ? budget - epoch.total : 0n) + ADA_OF(6) + deposit);
+    const [shard] = shardsOf(posted.built, 1);
+    expect(shard!.datum).toMatchObject({ bounty: ADA_OF(8), bountyBatch: 2, bountyLeft: ADA_OF(24) });
+    const shardDeposit = shard!.utxo.value.lovelace! - (isAda ? epoch.total : 0n) - ADA_OF(24);
+    expect(shardDeposit).toBeGreaterThan(1_000_000n);
+
+    // A veto returns the bounties with the rest.
+    const vetoed = await veto(ctx, { shards: shard!, now: NOW + MINUTE });
+    expect(outputLabelled(vetoed, "refund-0").value.lovelace).toBe(shard!.utxo.value.lovelace);
+
+    const now = posted.claimableAt;
+    const items = epoch.shards[0]!.leaves.map(claimItem);
+    const pay = async (from: ShardUtxo, some: typeof items, declineBounty?: boolean) => {
+      const claims = [{ shard: from, items: some }];
+      const tx = await claim(operatorCtx(), { claims, now, ...(declineBounty && { declineBounty }) });
+      const earnings = claimEarnings(tx, claims);
+      // The estimate is exactly what the operator's wallet gains or loses.
+      expect(delta(tx, OPERATOR_WALLET)).toBe(earnings.net);
+      expect(earnings.net).toBe(earnings.bounty - earnings.fee - earnings.vestingAda);
+      return { earnings, after: readShard(outputLabelled(tx, "continuation-0"), engine) };
+    };
+
+    // One leaf of five is no batch: it is paid, and earns nothing.
+    const single = await pay(shard!, items.slice(0, 1));
+    expect(single.earnings.bounty).toBe(0n);
+    expect(single.after.datum.bountyLeft).toBe(ADA_OF(24));
+    // Two leaves are a batch.
+    const full = await pay(single.after, items.slice(1, 3));
+    expect(full.earnings.bounty).toBe(ADA_OF(8));
+    expect(full.after.datum.bountyLeft).toBe(ADA_OF(16));
+    // A bounty declined stays in the shard, and is not offered again.
+    const declined = await pay(single.after, items.slice(1, 3), true);
+    expect(declined.earnings.bounty).toBe(0n);
+    expect(declined.after.datum.bountyLeft).toBe(ADA_OF(16));
+    expect(declined.after.utxo.value.lovelace! - full.after.utxo.value.lovelace!).toBe(ADA_OF(8));
+    // Two more, then nothing is left; or one, and then one that finishes the shard.
+    const third = await pay(full.after, items.slice(3, 4));
+    expect(third.earnings.bounty).toBe(0n);
+    const last = await pay(third.after, items.slice(4));
+    expect(last.earnings.bounty).toBe(ADA_OF(8));
+    expect(last.after.datum).toMatchObject({ remaining: 0n, bountyLeft: ADA_OF(8) });
+    // The unearned bounty goes back to the funder at the reclaim.
+    const reclaimed = await reclaim(ctx, { shards: last.after, now: NOW + 30 * DAY });
+    expect(outputLabelled(reclaimed, "refund-0").value.lovelace).toBe(ADA_OF(8) + shardDeposit);
+    // And closing returns the bounty budget.
+    const closed = await close(ctx, { campaign: afterPost });
+    expect(outputLabelled(closed, "payout").value.lovelace).toBe(afterPost.utxo.value.lovelace);
+  });
+
+  it("lets the validator refuse a bounty that was not earned", async () => {
+    const { campaign, epoch } = await bountyCampaign(REWARD, 1_000_000n, (i) => BigInt(i + 1));
+    const funded = readCampaign(
+      outputLabelled(await topUp(ctx, { settings, campaign, amount: 0n, bountyAmount: ADA_OF(4) }), "campaign"),
+      engine,
+    );
+    const posted = await postEpoch(ctx, { settings, campaign: funded, shards: shardSpecs(epoch), now: NOW });
+    const [shard] = shardsOf(posted.built, 1);
+    // The builder is told that one leaf is a batch, so it takes a bounty for one.
+    const forged = { utxo: shard!.utxo, datum: { ...shard!.datum, bountyBatch: 1 } };
+    await expect(
+      claim(operatorCtx(), {
+        claims: [{ shard: forged, items: [claimItem(epoch.shards[0]!.leaves[0]!)] }],
+        now: posted.claimableAt,
+      }),
+    ).rejects.toMatchObject(REJECTED);
+  });
+
+  it("judges each shard of a claim on its own leaves", async () => {
+    const created = await bountyCampaign(REWARD, 1_000_000n, (i) => BigInt(i + 1));
+    // Shards of 3 and 2 leaves: 2 + 1 bounties.
+    const epoch = epochOf(created.campaign.datum.id, 0);
+    const funded = readCampaign(
+      outputLabelled(
+        await topUp(ctx, { settings, campaign: created.campaign, amount: 0n, bountyAmount: ADA_OF(4) }),
+        "campaign",
+      ),
+      engine,
+    );
+    const posted = await postEpoch(ctx, { settings, campaign: funded, shards: shardSpecs(epoch), now: NOW });
+    const shards = shardsOf(posted.built, 2);
+    const claims = (counts: number[]) =>
+      shards.map((shard, i) => ({ shard, items: epoch.shards[i]!.leaves.slice(0, counts[i]).map(claimItem) }));
+    const earned = async (counts: number[]) =>
+      claimEarnings(await claim(operatorCtx(), { claims: claims(counts), now: posted.claimableAt }), claims(counts)).bounty;
+    // One leaf of each: two leaves in all, and no batch of either.
+    expect(await earned([1, 1])).toBe(0n);
+    expect(await earned([2, 1])).toBe(ADA_OF(8));
+    expect(await earned([2, 2])).toBe(ADA_OF(16));
+  });
+
+  const quoteTerms = (reward: typeof REWARD): QuoteTerms => ({
+    id: "1d".repeat(28),
+    owner: addressFromBech32(ownerAddress),
+    rewardPolicy: reward.policyId,
+    rewardName: reward.assetName,
+    window: 60 * MINUTE,
+    vestDuration: 30 * DAY,
+    recoveryGrace: 30 * DAY,
+    claimDeadline: NOW + 90 * DAY,
+  });
+
+  it("prices a full batch: the fee, the ada an operator adds, and the bounty that nets 5 ada", async () => {
+    const token = (await quoteClaim(ctx, quoteTerms(REWARD), 16))!;
+    // Every vesting output of a token needs its minimum ada.
+    expect(token.vestingAda).toBeGreaterThan(16n * 1_500_000n);
+    const required = TARGET_NET + token.fee + token.vestingAda;
+    expect(token.required).toBeGreaterThanOrEqual(required);
+    expect(token.required - required).toBeLessThan(100_000n);
+    expect(token.required % 100_000n).toBe(0n);
+    expect(token.size).toBeLessThan(DEFAULT_PROTOCOL_PARAMETERS.maxTxSize);
+
+    // An ada reward of at least the minimum ada needs none; a smaller one needs the difference.
+    const covered = (await quoteClaim(ctx, quoteTerms(ADA), 16, 2_000_000n))!;
+    expect(covered.vestingAda).toBe(0n);
+    const small = (await quoteClaim(ctx, quoteTerms(ADA), 16, 1_000_000n))!;
+    const dust = (await quoteClaim(ctx, quoteTerms(ADA), 16))!;
+    expect(dust.vestingAda - small.vestingAda).toBeGreaterThan(15n * 1_000_000n);
+    expect(covered.required).toBeLessThan(small.required);
+    expect(small.required).toBeLessThan(dust.required);
+  }, 60_000);
+
+  it("finds the largest batch, and refuses to create a campaign with a larger one or with too low a bounty", async () => {
+    const most = await largestBatch(ctx, quoteTerms(REWARD), 0n, 32);
+    expect(most).toBeGreaterThanOrEqual(16);
+    expect(await quoteClaim(ctx, quoteTerms(REWARD), most + 1)).toBeUndefined();
+
+    const { id: _, ...terms } = quoteTerms(REWARD);
+    const create = (bounty: { amount: bigint; batch: number; budget: bigint; allowLow?: boolean }) =>
+      createCampaign(ctx, {
+        ...terms,
+        budget: 1_000_000n,
+        settings,
+        owner: ownerAddress,
+        operator: OPERATOR,
+        reward: REWARD,
+        terms: TERMS,
+        now: NOW,
+        bounty,
+      });
+    // Too large a batch is refused whatever the bounty, override or not.
+    await expect(create({ amount: ADA_OF(500), batch: most + 1, budget: 0n, allowLow: true })).rejects.toThrow(
+      new RegExp(`does not fit in one transaction: at most ${most} leaves`),
+    );
+    await expect(create({ amount: ADA_OF(500), batch: 1_000_000, budget: 0n })).rejects.toThrow(/does not fit/);
+
+    const { required } = (await quoteClaim(ctx, quoteTerms(REWARD), 4))!;
+    await expect(create({ amount: required - 100_000n, batch: 4, budget: 0n })).rejects.toThrow(
+      /leaves an operator less than 5 ada per batch of 4/,
+    );
+    await expect(create({ amount: required, batch: 4, budget: ADA_OF(100) })).resolves.toBeDefined();
+    await expect(create({ amount: 1n, batch: 4, budget: 0n, allowLow: true })).resolves.toBeDefined();
+    // A bounty of 0 is no bounty, and money set aside for it would sit idle.
+    await expect(create({ amount: 0n, batch: 1, budget: 0n })).resolves.toBeDefined();
+    await expect(create({ amount: 0n, batch: 1, budget: 1n })).rejects.toThrow(/sit idle/);
+    await expect(create({ amount: 1n, batch: 0, budget: 0n })).rejects.toThrow(/at least 1/);
+  }, 120_000);
+
+  it("refuses a bounty top-up where there is no bounty, and an empty or negative one", async () => {
+    const { campaign } = await newCampaign();
+    await expect(topUp(ctx, { settings, campaign, amount: 0n, bountyAmount: 1n })).rejects.toThrow(/pays no bounty/);
+    await expect(topUp(ctx, { settings, campaign, amount: 0n })).rejects.toThrow(/positive/);
+    await expect(topUp(ctx, { settings, campaign, amount: 5n, bountyAmount: -1n })).rejects.toThrow(/negative/);
+  });
+
+  it("refuses at creation what cannot be posted to or would lock funds for good", async () => {
+    const args = {
+      settings,
+      owner: ownerAddress,
+      operator: OPERATOR,
+      reward: REWARD,
+      terms: TERMS,
+      budget: 1_000n,
+      window: 60 * MINUTE,
+      vestDuration: DAY,
+      recoveryGrace: DAY,
+      claimDeadline: NOW + DAY,
+      now: NOW,
+      ttlMs: MINUTE,
+    };
+    // Valid for a minute, then two windows of an hour: a millisecond more than that is enough.
+    const least = NOW + MINUTE + 2 * 60 * MINUTE;
+    await expect(createCampaign(ctx, { ...args, claimDeadline: least })).rejects.toThrow(/more than two windows/);
+    await expect(createCampaign(ctx, { ...args, claimDeadline: least + 1 })).resolves.toBeDefined();
+    const years = 3_650 * DAY;
+    await expect(createCampaign(ctx, { ...args, window: 90 * DAY + 1, claimDeadline: NOW + years })).rejects.toThrow(/90 days/);
+    await expect(createCampaign(ctx, { ...args, vestDuration: years + 1 })).rejects.toThrow(/vesting duration can be at most/);
+    await expect(createCampaign(ctx, { ...args, recoveryGrace: years + 1 })).rejects.toThrow(/grace can be at most/);
+    await expect(createCampaign(ctx, { ...args, claimDeadline: NOW + MINUTE + years + 1 })).rejects.toThrow(/days away/);
+    // The validator agrees that every limit may be reached.
+    await expect(
+      createCampaign(ctx, {
+        ...args,
+        window: 90 * DAY,
+        vestDuration: years,
+        recoveryGrace: years,
+        claimDeadline: NOW + MINUTE + years,
+      }),
+    ).resolves.toBeDefined();
+    // The terms' minimum becomes the campaign's, and 1 when they set none.
+    const minimum = async (minReward?: bigint) =>
+      readCampaign(
+        outputLabelled((await createCampaign(ctx, { ...args, ...(minReward !== undefined && { minReward }) })).built, "campaign"),
+        engine,
+      ).datum.minLeaf;
+    expect(await minimum()).toBe(1n);
+    expect(await minimum(0n)).toBe(1n);
+    expect(await minimum(250n)).toBe(250n);
+    await expect(createCampaign(ctx, { ...args, minReward: -1n })).rejects.toThrow(/minimum reward/);
+  });
+
+  it("posts only while a whole window is left to claim in, and no short shard before the last", async () => {
+    const { campaign, epoch } = await bountyCampaign(REWARD, 1_000_000n, (i) => BigInt(i + 1));
+    const funded = readCampaign(
+      outputLabelled(await topUp(ctx, { settings, campaign, amount: 0n, bountyAmount: ADA_OF(100) }), "campaign"),
+      engine,
+    );
+    const post = (maxLeaves: number, now = NOW) =>
+      postEpoch(ctx, {
+        settings,
+        campaign: funded,
+        shards: shardSpecs(
+          buildEpoch({
+            campaign: epoch.campaign,
+            epoch: 0,
+            maxLeaves,
+            allocations: epoch.shards[0]!.leaves.map(({ beneficiary, amount }) => ({ beneficiary, amount })),
+          }),
+        ),
+        now,
+        ttlMs: MINUTE,
+      });
+    // Batches of two: shards of 2, 2 and 1 are fine, five of 1 are not.
+    await expect(post(2)).resolves.toBeDefined();
+    await expect(post(1)).rejects.toThrow(/Shard 0 has 1 leaves, fewer than the bounty's batch of 2/);
+    // The window is ten minutes: claims must open ten minutes before the deadline at the latest.
+    const last = NOW + 30 * DAY - 21 * MINUTE;
+    await expect(post(2, last)).resolves.toBeDefined();
+    await expect(post(2, last + 1_000)).rejects.toThrow(/too late to post/);
+  });
+
+  it("earns a bounty only with leaves that count, and pays the others all the same", async () => {
+    // A minimum of 3 units: leaves of 1 and 2 do not count, 3, 4 and 5 do.
+    const { campaign, epoch } = await bountyCampaign(REWARD, 1_000_000n, (i) => BigInt(i + 1), 3n);
+    expect(campaign.datum.minLeaf).toBe(3n);
+    const funded = readCampaign(
+      outputLabelled(await topUp(ctx, { settings, campaign, amount: 0n, bountyAmount: ADA_OF(4) }), "campaign"),
+      engine,
+    );
+    const posted = await postEpoch(ctx, { settings, campaign: funded, shards: shardSpecs(epoch), now: NOW });
+    const [shard] = shardsOf(posted.built, 1);
+    expect(shard!.datum.minLeaf).toBe(3n);
+    const items = epoch.shards[0]!.leaves.map(claimItem);
+    const pay = async (from: ShardUtxo, at: number[]) => {
+      const claims = [{ shard: from, items: at.map((i) => items[i]!) }];
+      const tx = await claim(operatorCtx(), { claims, now: posted.claimableAt });
+      return { bounty: claimEarnings(tx, claims).bounty, after: readShard(outputLabelled(tx, "continuation-0"), engine) };
+    };
+    // Two leaves, of which one counts: no batch. Two that count, with a small one beside them: a batch.
+    expect((await pay(shard!, [0, 2])).bounty).toBe(0n);
+    const batch = await pay(shard!, [0, 2, 3]);
+    expect(batch.bounty).toBe(ADA_OF(8));
+    // The finish earns a bounty with a leaf that counts, and none with small ones alone.
+    expect((await pay(batch.after, [1, 4])).bounty).toBe(ADA_OF(8));
+    const single = await pay(batch.after, [4]);
+    expect(single.bounty).toBe(0n);
+    const dust = await pay(single.after, [1]);
+    expect(dust.bounty).toBe(0n);
+    expect(dust.after.datum).toMatchObject({ remaining: 0n, bountyLeft: ADA_OF(16) });
   });
 });

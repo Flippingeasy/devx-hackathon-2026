@@ -1,6 +1,6 @@
 import type { Credential } from "@contracts-library/meshjs";
 
-import { blake2b } from "./merkle.js";
+import { blake2b, MAX_U64 } from "./merkle.js";
 
 // A campaign's terms: which positions qualify and how an epoch's budget is
 // split among them. The campaign commits to them at creation: its datum's
@@ -13,10 +13,12 @@ import { blake2b } from "./merkle.js";
 // `termsToJson` writes the canonical text: fixed key order, two-space indent,
 // a trailing newline, exclusions sorted and lower-case.
 //
+// Version 2 adds a minimum reward. Version 1 files read, write and hash exactly
+// as they always did.
+//
 // Pure, and safe in a browser.
 
-export type Terms = {
-  version: 1;
+type CommonTerms = {
   /** What the campaign rewards, for people to read. */
   name: string;
   /** The qualifying asset, "POLICY.NAME" with both parts hex. */
@@ -30,7 +32,46 @@ export type Terms = {
   snapshots?: string;
 };
 
+export type Terms = CommonTerms &
+  (
+    | { version: 1 }
+    | {
+        version: 2;
+        /**
+         * The smallest reward an epoch pays, in the reward asset's smallest
+         * unit, at least 1. Holders whose share is below it get nothing, and
+         * the budget is split again among the rest.
+         */
+        minReward: bigint;
+      }
+  );
+
+/** The smallest reward the terms allow: 0 when they set none. */
+export function minRewardOf(terms: Terms): bigint {
+  return terms.version === 2 ? terms.minReward : 0n;
+}
+
+/**
+ * The `min_leaf` a campaign under these terms must record on chain: their
+ * minimum reward, or 1, the engine's own minimum, when they set none. The two
+ * are one rule, so a campaign where they differ is misconfigured.
+ */
+export function minLeafOf(terms: Terms): bigint {
+  const least = minRewardOf(terms);
+  return least > 1n ? least : 1n;
+}
+
+/** The units a duration may be written in, in ms. */
+export const UNIT_MS = { ms: 1, s: 1_000, m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
+
+/** How long the terms say an epoch lasts, in ms; undefined when they do not say. */
+export function epochLengthOf(terms: Terms): number | undefined {
+  const match = /^(\d+)(ms|s|m|h|d)?$/.exec(terms.epoch ?? "");
+  return match === null ? undefined : Number(match[1]) * UNIT_MS[(match[2] ?? "ms") as keyof typeof UNIT_MS];
+}
+
 const KEYS = ["version", "name", "asset", "exclude", "weight", "epoch", "snapshots"];
+const KEYS_2 = [...KEYS, "minReward"];
 const ASSET = /^[0-9a-f]{56}\.(?:[0-9a-f]{2}){0,32}$/;
 const DURATION = /^\d+(?:ms|s|m|h|d)?$/;
 
@@ -53,13 +94,25 @@ function byCredential(a: Credential, b: Credential): number {
   return key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0;
 }
 
+/** A minimum reward: a bigint, or as the file writes it, a decimal string with no leading zero. */
+function minRewardFrom(value: unknown): bigint {
+  const amount = typeof value === "string" && /^[1-9]\d*$/.test(value) ? BigInt(value) : value;
+  if (typeof amount !== "bigint" || amount < 1n || amount > MAX_U64) {
+    fail('version 2 needs minReward, a whole number of at least 1 written as a string, such as "1500000"');
+  }
+  return amount;
+}
+
 /** Check every field of parsed JSON and normalise it: lower-case hex, exclusions sorted and unique. */
 function checkTerms(value: unknown): Terms {
   if (typeof value !== "object" || value === null || Array.isArray(value)) fail("not a JSON object");
   const t = value as Record<string, unknown>;
-  const unknown = Object.keys(t).filter((k) => !KEYS.includes(k));
+  if (t.version !== 1 && t.version !== 2) {
+    fail(`unknown version ${JSON.stringify(t.version)}; this reads versions 1 and 2`);
+  }
+  const known = t.version === 1 ? KEYS : KEYS_2;
+  const unknown = Object.keys(t).filter((k) => !known.includes(k));
   if (unknown.length > 0) fail(`unknown field ${unknown.map((k) => `"${k}"`).join(", ")}`);
-  if (t.version !== 1) fail(`unknown version ${JSON.stringify(t.version)}; this reads version 1`);
   if (typeof t.name !== "string" || t.name.trim() === "") fail("name must be a non-empty string");
   if (typeof t.asset !== "string" || !ASSET.test(t.asset.toLowerCase())) {
     fail('asset must be "POLICY.NAME", a 28-byte policy id and a name of up to 32 bytes, both hex');
@@ -78,7 +131,7 @@ function checkTerms(value: unknown): Terms {
     exclude.set(`${credential.kind}:${credential.hash}`, credential);
   });
   return {
-    version: 1,
+    ...(t.version === 1 ? { version: 1 } : { version: 2, minReward: minRewardFrom(t.minReward) }),
     name: t.name,
     asset: t.asset.toLowerCase(),
     exclude: [...exclude.values()].sort(byCredential),
@@ -97,6 +150,7 @@ export function termsToJson(terms: Terms): string {
     asset: t.asset,
     exclude: t.exclude.map((c) => ({ kind: c.kind, hash: c.hash })),
     weight: t.weight,
+    ...(t.version === 2 && { minReward: t.minReward.toString() }),
     ...(t.epoch !== undefined && { epoch: t.epoch }),
     ...(t.snapshots !== undefined && { snapshots: t.snapshots }),
   };

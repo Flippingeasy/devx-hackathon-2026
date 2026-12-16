@@ -7,9 +7,11 @@ import {
   allocationsFromJson,
   allocationsToJson,
   buildEpoch,
+  checkAgainstCampaign,
   credentialKey,
   epochFromJson,
   epochToJson,
+  extraShards,
   shardSpecs,
   snapshotsFromJson,
   verifyEpoch,
@@ -259,6 +261,65 @@ describe("allocate", () => {
     ]);
   });
 
+  it("drops holders below the minimum reward and splits the budget again among the rest", () => {
+    const split = (budget: bigint, balances: bigint[], minReward?: bigint) =>
+      allocate({
+        budget,
+        start: T0,
+        end: T0 + DAY,
+        snapshots: [{ time: T0, balances: balances.map((balance, i) => ({ credential: cred(i + 1), balance })) }],
+        ...(minReward !== undefined && { minReward }),
+      });
+    const amounts = (r: ReturnType<typeof split>) => r.allocations.map((a) => [a.beneficiary.hash.slice(0, 2), a.amount]);
+    // 10 of 100 is below 20, and 90 is shared by the other two.
+    const one = split(90n, [10n, 30n, 60n], 10n);
+    expect(amounts(one)).toEqual([["02", 30n], ["03", 60n]]);
+    expect(one.belowMinimum).toBe(1);
+    // No minimum, and a minimum everyone reaches, change nothing.
+    expect(split(100n, [10n, 30n, 60n], 10n).allocations).toEqual(split(100n, [10n, 30n, 60n]).allocations);
+    expect(split(100n, [10n, 30n, 60n]).belowMinimum).toBe(0);
+    // Those who are dropped leave more for the rest, and nobody falls below in the second pass.
+    expect(amounts(split(100n, [9n, 9n, 41n, 41n], 10n))).toEqual([["03", 50n], ["04", 50n]]);
+    // Equal holders are dropped together, though a rounding unit would lift one of them.
+    const tied = split(101n, [1n, 1n], 51n);
+    expect(tied).toMatchObject({ allocations: [], belowMinimum: 2 });
+    // Nobody qualifies: nothing to post, and nobody gets the whole budget by default.
+    expect(split(100n, [1n, 1n, 1n], 34n)).toMatchObject({ allocations: [], belowMinimum: 3 });
+    expect(split(100n, [1n, 1n, 1n], 33n).allocations.map((a) => a.amount)).toEqual([34n, 33n, 33n]);
+    // One holder alone gets it all, or nothing when the budget itself is below the minimum.
+    expect(amounts(split(100n, [5n], 100n))).toEqual([["01", 100n]]);
+    expect(split(99n, [5n], 100n).allocations).toEqual([]);
+    expect(() => split(100n, [1n], -1n)).toThrow(/negative/);
+  });
+
+  it("keeps the budget whole and everyone at the minimum or above, whatever the positions", () => {
+    let seed = 7;
+    const next = (n: number) => (seed = (seed * 48_271) % 2_147_483_647) % n;
+    for (let round = 0; round < 200; round++) {
+      const balances = Array.from({ length: 1 + next(40) }, (_, i) => ({
+        credential: cred(i + 1),
+        balance: BigInt(1 + next(round % 2 === 0 ? 1_000 : 5)),
+      }));
+      const budget = BigInt(1 + next(100_000));
+      const minReward = BigInt(next(5_000));
+      const run = (snapshot: typeof balances) =>
+        allocate({ budget, start: T0, end: T0 + DAY, snapshots: [{ time: T0, balances: snapshot }], minReward });
+      const result = run(balances);
+      // The order of the snapshot does not matter.
+      expect(run([...balances].reverse())).toEqual(result);
+      const paid = new Map(result.allocations.map((a) => [a.beneficiary.hash, a.amount]));
+      if (paid.size === 0) continue;
+      expect([...paid.values()].reduce((a, b) => a + b, 0n)).toBe(budget);
+      expect([...paid.values()].every((a) => a >= minReward)).toBe(true);
+      // Whoever is paid holds at least as much as whoever is not.
+      const least = balances.filter((b) => paid.has(b.credential.hash)).map((b) => b.balance);
+      const dropped = balances.filter((b) => !paid.has(b.credential.hash)).map((b) => b.balance);
+      if (minReward > 0n && dropped.length > 0) {
+        expect(dropped.every((d) => least.every((k) => d < k))).toBe(true);
+      }
+    }
+  });
+
   it("refuses an empty or malformed epoch", () => {
     expect(() => allocate({ budget: 1n, start: T0, end: T0 + 1, snapshots: [] })).toThrow(/No qualifying/);
     expect(() => allocate({ budget: 0n, start: T0, end: T0 + 1, snapshots: [] })).toThrow(/positive/);
@@ -297,6 +358,41 @@ describe("epoch files", () => {
     expect(() => buildEpoch({ campaign: "0f".repeat(28), epoch: 0, allocations: many(17), maxLeaves: 1 })).toThrow(
       /at most 16/,
     );
+  });
+
+  it("counts the shards an epoch has beyond what its leaves need, a problem when they pay bounties", () => {
+    expect(extraShards([10])).toBe(0);
+    expect(extraShards([2048, 1])).toBe(0);
+    expect(extraShards([1024, 1024])).toBe(1);
+    expect(extraShards([4, 4, 2])).toBe(2);
+    expect(extraShards(Array(16).fill(2048))).toBe(0);
+    const split = buildEpoch({ campaign: "0f".repeat(28), epoch: 0, allocations: many(10), maxLeaves: 4 });
+    expect(verifyEpoch(split).ok).toBe(true);
+    const rules = { bounty: 1n, bountyBatch: 4, minLeaf: 1n };
+    expect(checkAgainstCampaign(split, rules)).toEqual({
+      problems: ["3 shards, 2 more than the leaves need: each offers bounties of its own"],
+      shards: [0, 1, 2],
+    });
+    expect(checkAgainstCampaign(split, { ...rules, bounty: 0n }).problems).toEqual([]);
+    const whole = buildEpoch({ campaign: "0f".repeat(28), epoch: 0, allocations: many(10) });
+    expect(checkAgainstCampaign(whole, rules)).toEqual({ problems: [], shards: [] });
+    // Shards of less than a batch, and leaves below the minimum: amounts run from 1 to 10.
+    expect(checkAgainstCampaign(split, { ...rules, bountyBatch: 5 }).problems.slice(1)).toEqual([
+      "shard 0 has 4 leaves, fewer than the bounty's batch of 5",
+      "shard 1 has 4 leaves, fewer than the bounty's batch of 5",
+    ]);
+    expect(checkAgainstCampaign(split, { bounty: 0n, bountyBatch: 1, minLeaf: 6n })).toEqual({
+      problems: ["shard 0: 4 leaf(s) below the campaign's minimum of 6", "shard 1: 1 leaf(s) below the campaign's minimum of 6"],
+      shards: [0, 1],
+    });
+  });
+
+  it("cuts an epoch so that only its last shard can be short", () => {
+    for (const n of [1, 2047, 2048, 2049, 4096, 5000]) {
+      const sizes = buildEpoch({ campaign: "0f".repeat(28), epoch: 0, allocations: many(n) }).shards.map((s) => s.leaves.length);
+      expect(sizes.slice(0, -1).every((size) => size === 2048)).toBe(true);
+      expect(extraShards(sizes)).toBe(0);
+    }
   });
 
   it("survives JSON and is caught when tampered with", () => {

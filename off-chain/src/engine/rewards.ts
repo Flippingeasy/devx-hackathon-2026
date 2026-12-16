@@ -1,6 +1,6 @@
 import type { Credential } from "@contracts-library/meshjs";
 
-import { type ClaimItem, paymentCredentialOf, type ShardSpec } from "./data.js";
+import { type CampaignDatum, type ClaimItem, paymentCredentialOf, type ShardSpec } from "./data.js";
 import { buildTree, MAX_U64, type ProofStep, verify } from "./merkle.js";
 
 // The operator's side of an epoch (spec/campaign-engine.md, "Off-chain loop"):
@@ -56,11 +56,18 @@ export type AllocateInput = {
   snapshots: Snapshot[];
   /** Credentials that do not qualify (for example the pool script holding liquidity). */
   exclude?: Credential[];
+  /** The smallest reward to pay (the terms' `minReward`); 0, the default, for no minimum. */
+  minReward?: bigint;
 };
 
 export type AllocationResult = {
-  /** One per beneficiary with a reward, ordered by credential. Amounts add up to the budget. */
+  /**
+   * One per beneficiary with a reward, ordered by credential. Amounts add up to
+   * the budget, or there are none, when nobody reaches the minimum reward.
+   */
   allocations: Allocation[];
+  /** Holders who qualify but whose share is below the minimum reward. */
+  belowMinimum: number;
   /** Σ balance × ms over every qualifying position. */
   totalWeight: bigint;
   /** The same, in balance-days, as a decimal string. */
@@ -91,15 +98,25 @@ export function toBalanceDays(weight: bigint): string {
  * hold from its time until the next snapshot's (the last until `end`); only
  * the part inside [start, end) counts, and time before the first snapshot
  * counts for nothing. Positions are grouped by beneficiary credential, so
- * splitting a position across wallets changes nothing but rounding.
+ * splitting a position across wallets changes nothing in the rewards but
+ * rounding. (It can still gain the minimum ada and the bounties that come with
+ * more leaves: see spec/operator-bounty.md.)
  *
  * Each reward is floor(budget × weight / total weight). The rounding remainder
  * (fewer units than beneficiaries) goes one unit each to the largest
  * positions, ties broken by credential, so the result is deterministic.
+ *
+ * With `minReward`, everyone whose floor is below it is dropped at once and the
+ * whole budget is split again among the rest, until nobody is below. Holders of
+ * equal weight are always dropped or kept together, whatever their
+ * credentials. If nobody is left, there are no allocations: the epoch is not
+ * posted, and its budget stays in the campaign.
  */
 export function allocate(input: AllocateInput): AllocationResult {
   const { budget, start, end } = input;
+  const minReward = input.minReward ?? 0n;
   if (budget <= 0n) throw new Error("The budget must be positive");
+  if (minReward < 0n) throw new Error("The minimum reward cannot be negative");
   if (!(Number.isSafeInteger(start) && Number.isSafeInteger(end) && end > start)) {
     throw new Error("The epoch must end after it starts (POSIX ms)");
   }
@@ -137,12 +154,25 @@ export function allocate(input: AllocateInput): AllocationResult {
   if (totalWeight === 0n) throw new Error("No qualifying positions in the epoch");
 
   // Largest positions first, ties by credential: they take the remainder.
-  const ranked = [...positions.values()].sort(
+  let ranked = [...positions.values()].sort(
     (a, b) =>
       (a.weight > b.weight ? -1 : a.weight < b.weight ? 1 : 0) ||
       (credentialKey(a.beneficiary) < credentialKey(b.beneficiary) ? -1 : 1),
   );
-  const amounts = ranked.map((p) => (budget * p.weight) / totalWeight);
+  // Drop whoever falls below the minimum, and split again, until it is stable.
+  const qualifying = ranked.length;
+  let shared = totalWeight;
+  while (ranked.length > 0) {
+    const kept = ranked.filter((p) => (budget * p.weight) / shared >= minReward);
+    if (kept.length === ranked.length) break;
+    ranked = kept;
+    shared = kept.reduce((acc, p) => acc + p.weight, 0n);
+  }
+  const belowMinimum = qualifying - ranked.length;
+  if (ranked.length === 0) {
+    return { allocations: [], belowMinimum, totalWeight, balanceDays: toBalanceDays(totalWeight) };
+  }
+  const amounts = ranked.map((p) => (budget * p.weight) / shared);
   let remainder = budget - amounts.reduce((acc, a) => acc + a, 0n);
   for (let i = 0; remainder > 0n; i++, remainder--) amounts[i] = amounts[i]! + 1n;
 
@@ -155,7 +185,7 @@ export function allocate(input: AllocateInput): AllocationResult {
     .filter((a) => a.amount > 0n)
     .sort((a, b) => (credentialKey(a.beneficiary) < credentialKey(b.beneficiary) ? -1 : 1));
 
-  return { allocations, totalWeight, balanceDays: toBalanceDays(totalWeight) };
+  return { allocations, belowMinimum, totalWeight, balanceDays: toBalanceDays(totalWeight) };
 }
 
 function beneficiaryOf(holding: Holding): Credential {
@@ -266,6 +296,16 @@ export function claimItem(leaf: EpochLeaf): ClaimItem {
   return { index: leaf.index, beneficiary: leaf.beneficiary, amount: leaf.amount, proof: leaf.proof };
 }
 
+/**
+ * How many shards an epoch has beyond what its leaves need: they fit in
+ * ceil(leaves / 2,048). Without a bounty extra shards are harmless. With one,
+ * each offers bounties of its own, so an operator could add shards to earn
+ * more (spec/operator-bounty.md, "Trust").
+ */
+export function extraShards(leaves: number[]): number {
+  return leaves.length - Math.ceil(leaves.reduce((acc, n) => acc + n, 0) / MAX_LEAVES);
+}
+
 /** The result of checking an epoch file. */
 export type EpochCheck = {
   ok: boolean;
@@ -319,6 +359,45 @@ export function verifyEpoch(epoch: Epoch): EpochCheck {
   const sum = epoch.shards.reduce((acc, s) => acc + s.total, 0n);
   if (sum !== epoch.total) problems.push(`epoch total ${epoch.total} != Σ shard totals ${sum}`);
   return { ok: problems.length === 0, problems, shards };
+}
+
+/**
+ * Check an epoch's leaves against the campaign's own rules, as its operator
+ * must before posting and a watcher after: no leaf below the minimum, and with
+ * a bounty no more shards than the leaves need, and none but the last with
+ * less than a full batch. `shards` are those at fault, all of them when the
+ * split is.
+ */
+export function checkAgainstCampaign(
+  epoch: Epoch,
+  campaign: Pick<CampaignDatum, "bounty" | "bountyBatch" | "minLeaf">,
+): { problems: string[]; shards: number[] } {
+  const { bounty, bountyBatch, minLeaf } = campaign;
+  const problems: string[] = [];
+  const wrong = new Set<number>();
+  for (const s of epoch.shards) {
+    const small = s.leaves.filter((leaf) => leaf.amount < minLeaf).length;
+    if (small > 0) {
+      problems.push(`shard ${s.shard}: ${small} leaf(s) below the campaign's minimum of ${minLeaf}`);
+      wrong.add(s.shard);
+    }
+  }
+  if (bounty > 0n) {
+    const extra = extraShards(epoch.shards.map((s) => s.leaves.length));
+    if (extra > 0) {
+      problems.push(
+        `${epoch.shards.length} shards, ${extra} more than the leaves need: each offers bounties of its own`,
+      );
+      for (const s of epoch.shards) wrong.add(s.shard);
+    }
+    for (const s of epoch.shards.slice(0, -1)) {
+      if (s.leaves.length < bountyBatch) {
+        problems.push(`shard ${s.shard} has ${s.leaves.length} leaves, fewer than the bounty's batch of ${bountyBatch}`);
+        wrong.add(s.shard);
+      }
+    }
+  }
+  return { problems, shards: [...wrong].sort((a, b) => a - b) };
 }
 
 // ---------------------------------------------------------------------------

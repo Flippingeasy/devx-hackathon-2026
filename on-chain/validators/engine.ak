@@ -8,6 +8,7 @@
 //// - linear vesting receives every claim: the engine pins every field of the
 ////   vesting output, because the vesting contract does not validate a lock.
 
+use aiken/cbor
 use aiken/collection/dict
 use aiken/collection/list
 use aiken/crypto.{ScriptHash, blake2b_224}
@@ -29,8 +30,9 @@ use engine/bits
 use engine/merkle
 use engine/types.{
   BurnTokens, Campaign, CampaignDatum, Claim, ClaimItem, Close, CreateCampaign,
-  EngineDatum, EngineParams, MintAction, MintShards, PostEpoch, ProtocolSettings,
-  Reclaim, Shard, ShardDatum, ShardSpec, SpendAction, TopUp, Veto,
+  EngineDatum, EngineParams, FeeTag, MintAction, MintShards, PostEpoch,
+  ProtocolSettings, Reclaim, Shard, ShardDatum, ShardSpec, SpendAction, TopUp,
+  Veto,
 }
 
 /// Most shards one epoch may create.
@@ -41,6 +43,22 @@ pub const max_leaves = 2048
 
 /// The highest fee the engine ever charges, whatever Settings says: 10%.
 pub const max_fee_bps = 1000
+
+// The longest times a campaign may set, in milliseconds. Nobody needs more, and
+// a mistyped unit (or a hostile funder) would otherwise lock rewards, refunds or
+// vesting for good.
+
+/// 90 days: a challenge window is for checking one epoch's roots.
+pub const max_window = 7_776_000_000
+
+/// 10 years of 365 days: longer than token vesting schedules run.
+pub const max_vest_duration = 315_360_000_000
+
+/// 10 years of 365 days, on top of vesting and the claim deadline.
+pub const max_recovery_grace = 315_360_000_000
+
+/// 10 years of 365 days from creation to the claim deadline.
+pub const max_campaign_length = 315_360_000_000
 
 validator engine(
   settings_policy: PolicyId,
@@ -68,29 +86,49 @@ validator engine(
         let nft = nft_name(c.id)
         let token = shard_token_name(c.id)
         let budget = c.budget - allocated
+        let bounties = list.foldl(
+          shards,
+          0,
+          fn(s, acc) { acc + shard_bounty(c.bounty, c.bounty_batch, s.leaves) },
+        )
+        let bounty_budget = c.bounty_budget - bounties
         expect Some(cont) = list.at(tx.outputs, cont_ix)
         let continuation: Data = Campaign(
-          CampaignDatum { ..c, budget, next_epoch: c.next_epoch + 1 },
+          CampaignDatum {
+            ..c,
+            budget,
+            next_epoch: c.next_epoch + 1,
+            bounty_budget,
+          },
         )
         and {
           assets.quantity_of(held, own_hash, nft) == 1,
           is_authorized(c.operator, tx.extra_signatories, tx.withdrawals),
           !params.paused,
           engine_inputs(tx, own_hash) == 1,
-          claimable_at < c.claim_deadline,
+          // Claims stay open for at least one window before the reclaim.
+          claimable_at + c.window <= c.claim_deadline,
           shard_count >= 1,
           shard_count <= max_shards,
           budget >= 0,
+          bounty_budget >= 0,
           cont.address == own_address,
           cont.datum == InlineDatum(continuation),
           cont.reference_script == None,
-          assets.quantity_of(cont.value, c.reward_policy, c.reward_name) >= budget,
+          funded(
+            cont.value,
+            c.reward_policy,
+            c.reward_name,
+            budget,
+            bounty_budget,
+          ),
           keeps_value(
             own_input.output.value,
             cont.value,
             c.reward_policy,
             c.reward_name,
             allocated,
+            bounties,
           ),
           assets.quantity_of(cont.value, own_hash, nft) == 1,
           holds_only(cont.value, c.reward_policy, c.reward_name, own_hash, nft),
@@ -110,13 +148,16 @@ validator engine(
         }
       }
 
-      TopUp { cont_ix, amount, fee_ix } -> {
+      TopUp { cont_ix, amount, fee_ix, bounty_amount } -> {
         expect Campaign(c) = datum
         let params = read_params(tx, settings_policy, settings_token_name)
         let nft = nft_name(c.id)
         let budget = c.budget + amount
+        let bounty_budget = c.bounty_budget + bounty_amount
         expect Some(cont) = list.at(tx.outputs, cont_ix)
-        let continuation: Data = Campaign(CampaignDatum { ..c, budget })
+        let continuation: Data = Campaign(
+          CampaignDatum { ..c, budget, bounty_budget },
+        )
         and {
           assets.quantity_of(held, own_hash, nft) == 1,
           is_authorized(
@@ -124,20 +165,31 @@ validator engine(
             tx.extra_signatories,
             tx.withdrawals,
           ),
-          amount > 0,
+          // Neither may be negative: one budget can never be turned into the
+          // other, so bounty money never becomes reward budget without a fee.
+          amount >= 0,
+          bounty_amount >= 0,
+          amount + bounty_amount > 0,
           !params.paused,
           engine_inputs(tx, own_hash) == 1,
           own_mint(tx, own_hash) == [],
           cont.address == own_address,
           cont.datum == InlineDatum(continuation),
           cont.reference_script == None,
-          assets.quantity_of(cont.value, c.reward_policy, c.reward_name) >= budget,
+          funded(
+            cont.value,
+            c.reward_policy,
+            c.reward_name,
+            budget,
+            bounty_budget,
+          ),
           keeps_value(
             own_input.output.value,
             cont.value,
             c.reward_policy,
             c.reward_name,
             -amount,
+            -bounty_amount,
           ),
           assets.quantity_of(cont.value, own_hash, nft) == 1,
           holds_only(cont.value, c.reward_policy, c.reward_name, own_hash, nft),
@@ -147,7 +199,7 @@ validator engine(
             c.reward_name,
             amount,
             fee_ix,
-            own_ref,
+            FeeTag { engine: own_hash, payer: own_ref },
             tx.outputs,
           ),
         }
@@ -182,8 +234,12 @@ validator engine(
           vesting_address(vesting_hash),
         )
         let remaining = d.remaining - paid
+        let taken = bounty_taken(d, claims, remaining)
+        let bounty_left = d.bounty_left - taken
         expect Some(cont) = list.at(tx.outputs, cont_ix)
-        let continuation: Data = Shard(ShardDatum { ..d, claimed, remaining })
+        let continuation: Data = Shard(
+          ShardDatum { ..d, claimed, remaining, bounty_left },
+        )
         and {
           assets.quantity_of(held, own_hash, token) == 1,
           own_mint(tx, own_hash) == [],
@@ -194,13 +250,20 @@ validator engine(
           cont.address == own_address,
           cont.datum == InlineDatum(continuation),
           cont.reference_script == None,
-          assets.quantity_of(cont.value, d.reward_policy, d.reward_name) >= remaining,
+          funded(
+            cont.value,
+            d.reward_policy,
+            d.reward_name,
+            remaining,
+            bounty_left,
+          ),
           keeps_value(
             own_input.output.value,
             cont.value,
             d.reward_policy,
             d.reward_name,
             paid,
+            taken,
           ),
           assets.quantity_of(cont.value, own_hash, token) == 1,
           holds_only(
@@ -284,6 +347,7 @@ validator engine(
           own_mint(tx, policy_id) == [Pair(nft, 1)],
           !params.paused,
           out.address.payment_credential == Script(policy_id),
+          address_ok(out.address),
           out.reference_script == None,
           c.id == id,
           bytearray.length(c.terms) == 32,
@@ -292,12 +356,29 @@ validator engine(
           c.budget > 0,
           c.window > 0,
           c.window >= params.min_window,
+          c.window <= max_window,
           c.vest_duration > 0,
+          c.vest_duration <= max_vest_duration,
           c.recovery_grace > 0,
+          c.recovery_grace <= max_recovery_grace,
           c.next_epoch == 0,
-          c.claim_deadline > upper(tx) + c.window,
+          // Room for one epoch: its challenge window, then its claim period.
+          c.claim_deadline > upper(tx) + 2 * c.window,
+          // The ledger refuses a script transaction whose upper bound lies
+          // past its short forecast horizon, so this bound is close to now.
+          c.claim_deadline <= upper(tx) + max_campaign_length,
           c.reward_policy != policy_id,
-          assets.quantity_of(out.value, c.reward_policy, c.reward_name) >= c.budget,
+          c.bounty >= 0,
+          c.bounty_batch >= 1,
+          c.bounty_budget >= 0,
+          c.min_leaf >= 1,
+          funded(
+            out.value,
+            c.reward_policy,
+            c.reward_name,
+            c.budget,
+            c.bounty_budget,
+          ),
           assets.quantity_of(out.value, policy_id, nft) == 1,
           holds_only(out.value, c.reward_policy, c.reward_name, policy_id, nft),
           fee_paid(
@@ -306,7 +387,7 @@ validator engine(
             c.reward_name,
             c.budget,
             fee_ix,
-            seed,
+            FeeTag { engine: policy_id, payer: seed },
             tx.outputs,
           ),
         }
@@ -455,26 +536,74 @@ fn only_reward(
   )
 }
 
+/// The value covers `amount` of the reward asset and `bounty` lovelace. When
+/// the reward is ada both come out of the same lovelace, so it must cover
+/// their sum: a bounty is never paid out of a reward, nor a reward out of a
+/// bounty.
+fn funded(
+  value: Assets,
+  reward_policy: PolicyId,
+  reward_name: AssetName,
+  amount: Int,
+  bounty: Int,
+) -> Bool {
+  if reward_policy == assets.ada_policy_id {
+    assets.quantity_of(value, reward_policy, reward_name) >= amount + bounty
+  } else {
+    assets.quantity_of(value, reward_policy, reward_name) >= amount && assets.lovelace_of(
+      value,
+    ) >= bounty
+  }
+}
+
 /// `after` holds everything `before` held except at most `paid` of the reward
-/// asset. Whatever an action does not pay out stays locked, including ada and
-/// reward funds beyond the tracked amount, so no surplus can be skimmed. A
-/// negative `paid` demands that much more (a top-up).
+/// asset and `bounty` lovelace. Whatever an action does not pay out stays
+/// locked, including ada and reward funds beyond the tracked amounts, so no
+/// surplus can be skimmed. A negative `paid` or `bounty` demands that much
+/// more (a top-up).
 fn keeps_value(
   before: Assets,
   after: Assets,
   reward_policy: PolicyId,
   reward_name: AssetName,
   paid: Int,
+  bounty: Int,
 ) -> Bool {
-  let reward_kept = assets.quantity_of(after, reward_policy, reward_name) >= assets.quantity_of(
-    before,
-    reward_policy,
-    reward_name,
-  ) - paid
+  let reward_before = assets.quantity_of(before, reward_policy, reward_name)
+  let reward_after = assets.quantity_of(after, reward_policy, reward_name)
   if reward_policy == assets.ada_policy_id {
-    reward_kept
+    reward_after >= reward_before - paid - bounty
   } else {
-    reward_kept && assets.lovelace_of(after) >= assets.lovelace_of(before)
+    reward_after >= reward_before - paid && assets.lovelace_of(after) >= assets.lovelace_of(
+      before,
+    ) - bounty
+  }
+}
+
+/// The lovelace a shard of `leaves` leaves gets for bounties: one bounty per
+/// full or partial batch, the most its claims can ever earn.
+pub fn shard_bounty(bounty: Int, batch: Int, leaves: Int) -> Int {
+  bounty * ( ( leaves + batch - 1 ) / batch )
+}
+
+/// The bounty a claim on this shard earns, judged on its own claim items
+/// alone. Only leaves of at least `min_leaf` count: dust earns nothing. A claim
+/// earns the bounty if it pays a full batch of leaves that count, or if it
+/// finishes the shard and pays at least one. `claims_ok` refuses a leaf listed
+/// twice, so every item counted is a distinct leaf being paid. A claim that
+/// earns nothing is still valid. So is one whose bounty the shard cannot cover:
+/// a shortfall never blocks a reward.
+fn bounty_taken(d: ShardDatum, claims: List<ClaimItem>, remaining: Int) -> Int {
+  let counted = list.count(claims, fn(item) { item.amount >= d.min_leaf })
+  let needed = if remaining == 0 {
+    1
+  } else {
+    d.bounty_batch
+  }
+  if counted >= needed && d.bounty_left >= d.bounty {
+    d.bounty
+  } else {
+    0
   }
 }
 
@@ -492,16 +621,16 @@ pub fn fee_due(fee_bps: Int, amount: Int) -> Int {
 
 /// The engine fee on `amount` reaches the fee address, in the reward asset.
 /// The rate comes from Settings, capped at `max_fee_bps`. The fee output is
-/// tagged with `payer`, the reference of the input the deposit answers for
-/// (the seed at creation, the campaign UTxO at a top-up), so it can be counted
-/// for this deposit alone, and never doubles as the deposit's own output.
+/// tagged with this engine's policy and the reference of the input the deposit
+/// answers for, so it can be counted for this deposit alone, by this deployment
+/// alone, and never doubles as the deposit's own output.
 fn fee_paid(
   params: EngineParams,
   reward_policy: PolicyId,
   reward_name: AssetName,
   amount: Int,
   fee_ix: Int,
-  payer: OutputReference,
+  payer: FeeTag,
   outputs: List<Output>,
 ) -> Bool {
   let fee = fee_due(params.fee_bps, amount)
@@ -537,7 +666,7 @@ fn paid_back(
     out.datum == InlineDatum(tag),
     out.reference_script == None,
     only_reward(out.value, reward_policy, reward_name),
-    keeps_value(held, out.value, reward_policy, reward_name, 0),
+    keeps_value(held, out.value, reward_policy, reward_name, 0, 0),
   }
 }
 
@@ -604,6 +733,7 @@ fn shards_ok(
       } else {
         c.claim_deadline
       }
+      let bounty_left = shard_bounty(c.bounty, c.bounty_batch, spec.leaves)
       let expected: Data = Shard(
         ShardDatum {
           campaign: c.id,
@@ -622,9 +752,20 @@ fn shards_ok(
           vest_start: ctx.claimable_at,
           vest_end,
           recovery_time: recovery_from + c.recovery_grace,
+          bounty: c.bounty,
+          bounty_batch: c.bounty_batch,
+          bounty_left,
+          min_leaf: c.min_leaf,
         },
       )
       and {
+        // Every shard but the last holds a full batch, so cutting an epoch
+        // into small shards does not multiply its bounties.
+        or {
+          c.bounty == 0,
+          list.is_empty(rest),
+          spec.leaves >= c.bounty_batch,
+        },
         bytearray.length(spec.root) == 32,
         spec.total > 0,
         spec.leaves >= 1,
@@ -632,7 +773,13 @@ fn shards_ok(
         out.address == ctx.address,
         out.datum == InlineDatum(expected),
         out.reference_script == None,
-        assets.quantity_of(out.value, c.reward_policy, c.reward_name) >= spec.total,
+        funded(
+          out.value,
+          c.reward_policy,
+          c.reward_name,
+          spec.total,
+          bounty_left,
+        ),
         assets.quantity_of(out.value, ctx.own_hash, ctx.token) == 1,
         holds_only(
           out.value,
@@ -763,6 +910,12 @@ fn tagged(out: Output, ref: OutputReference) -> Output {
   Output { ..out, datum: InlineDatum(tag) }
 }
 
+/// A fee output tagged for `policy`'s deposit from the input `payer`.
+fn fee_tagged(out: Output, policy: PolicyId, payer: OutputReference) -> Output {
+  let tag: Data = FeeTag { engine: policy, payer }
+  Output { ..out, datum: InlineDatum(tag) }
+}
+
 fn key_output(key: ByteArray, value: Assets) -> Output {
   Output {
     address: address.from_verification_key(key),
@@ -775,6 +928,17 @@ fn key_output(key: ByteArray, value: Assets) -> Output {
 fn reward(amount: Int) -> Assets {
   assets.from_lovelace(2_000_000)
     |> assets.add(test_reward_policy, test_reward_name, amount)
+}
+
+/// `amount` of any reward asset, `bounty` lovelace, and the same 2 ada deposit
+/// as `reward`.
+fn holding(
+  policy: PolicyId,
+  name: AssetName,
+  amount: Int,
+  bounty: Int,
+) -> Assets {
+  assets.from_lovelace(2_000_000 + bounty) |> assets.add(policy, name, amount)
 }
 
 fn settings_ref(paused: Bool) -> Input {
@@ -818,13 +982,18 @@ fn the_campaign() -> CampaignDatum {
     recovery_grace: 365 * day,
     claim_deadline: 100 * day,
     next_epoch: 0,
+    bounty: 0,
+    bounty_batch: 1,
+    bounty_budget: 0,
+    min_leaf: 1,
   }
 }
 
 fn campaign_output(c: CampaignDatum) -> Output {
   Output {
     address: address.from_script(own),
-    value: reward(c.budget) |> assets.add(own, nft_name(c.id), 1),
+    value: holding(c.reward_policy, c.reward_name, c.budget, c.bounty_budget)
+      |> assets.add(own, nft_name(c.id), 1),
     datum: inline(Campaign(c)),
     reference_script: None,
   }
@@ -904,6 +1073,15 @@ fn spec_of(leaves: List<merkle.Leaf>) -> ShardSpec {
   ShardSpec { root, total, leaves: list.length(leaves) }
 }
 
+/// Batches needed to pay `leaves` leaves, counted one batch at a time.
+fn batches_in(leaves: Int, batch: Int) -> Int {
+  if leaves <= 0 {
+    0
+  } else {
+    1 + batches_in(leaves - batch, batch)
+  }
+}
+
 /// The shard datum the spec prescribes for shard `i` of the campaign's next
 /// epoch.
 fn shard_of(
@@ -935,13 +1113,18 @@ fn shard_of(
     vest_start: claimable_at,
     vest_end,
     recovery_time: recovery_from + c.recovery_grace,
+    bounty: c.bounty,
+    bounty_batch: c.bounty_batch,
+    bounty_left: c.bounty * batches_in(spec.leaves, c.bounty_batch),
+    min_leaf: c.min_leaf,
   }
 }
 
 fn shard_output(d: ShardDatum, funds: Int) -> Output {
   Output {
     address: address.from_script(own),
-    value: reward(funds) |> assets.add(own, shard_token_name(d.campaign), 1),
+    value: holding(d.reward_policy, d.reward_name, funds, d.bounty_left)
+      |> assets.add(own, shard_token_name(d.campaign), 1),
     datum: inline(Shard(d)),
     reference_script: None,
   }
@@ -984,19 +1167,21 @@ fn lock_of(d: ShardDatum, it: ClaimItem) -> VestingDatum {
 
 fn vesting_output(lock: VestingDatum, amount: Int) -> Output {
   let raw: Data = lock
+  expect [asset] = lock.vesting
   Output {
     address: vesting_address(test_vesting),
-    value: reward(amount),
+    value: holding(asset.policy, asset.name, amount, 0),
     datum: InlineDatum(raw),
     reference_script: None,
   }
 }
 
-/// The shard after paying `items`. A leaf that is already marked stays marked
-/// (so a fixture for a double claim builds cleanly and the validator, not the
-/// fixture, is what rejects it).
+/// The shard after paying `items` in one claim, with the bounty that claim
+/// earns taken. A leaf that is already marked stays marked (so a fixture for a
+/// double claim builds cleanly and the validator, not the fixture, is what
+/// rejects it).
 fn after_claims(d: ShardDatum, items: List<ClaimItem>) -> ShardDatum {
-  list.foldl(
+  let paid = list.foldl(
     items,
     d,
     fn(it, acc) {
@@ -1011,6 +1196,16 @@ fn after_claims(d: ShardDatum, items: List<ClaimItem>) -> ShardDatum {
       }
     },
   )
+  let big = list.filter(items, fn(it) { it.amount >= d.min_leaf })
+  let earned = or {
+    paid.remaining == 0 && big != [],
+    list.length(big) >= d.bounty_batch,
+  }
+  if earned && d.bounty_left >= d.bounty {
+    ShardDatum { ..paid, bounty_left: d.bounty_left - d.bounty }
+  } else {
+    paid
+  }
 }
 
 // ------------------------------------------------------------------------------
@@ -1035,9 +1230,17 @@ fn create_tx(
     outputs: [
       Output {
         ..campaign_output(c),
-        value: reward(funded) |> assets.add(own, nft_name(c.id), 1),
+        value: holding(c.reward_policy, c.reward_name, funded, c.bounty_budget)
+          |> assets.add(own, nft_name(c.id), 1),
       },
-      tagged(key_output(treasury_key, reward(fee)), oref(7)),
+      fee_tagged(
+        key_output(
+          treasury_key,
+          holding(c.reward_policy, c.reward_name, fee, 0),
+        ),
+        own,
+        oref(7),
+      ),
     ],
     mint: assets.from_asset(own, nft_name(c.id), 1),
     validity_range: interval.between(0, hour),
@@ -1135,6 +1338,11 @@ fn post_tx(c: CampaignDatum, specs: List<ShardSpec>) -> Transaction {
     ..c,
     budget: c.budget - allocated,
     next_epoch: c.next_epoch + 1,
+    bounty_budget: c.bounty_budget - list.foldl(
+      specs,
+      0,
+      fn(s, acc) { acc + c.bounty * batches_in(s.leaves, c.bounty_batch) },
+    ),
   }
   Transaction {
     ..placeholder,
@@ -1505,7 +1713,7 @@ fn refund_tx(
       tagged(
         Output {
           address: d.owner,
-          value: reward(refund),
+          value: holding(d.reward_policy, d.reward_name, refund, d.bounty_left),
           datum: NoDatum,
           reference_script: None,
         },
@@ -1609,20 +1817,57 @@ fn top_up_tx(
   fee: Int,
   signer: ByteArray,
 ) -> Transaction {
+  top_up_both_tx(c, amount, 0, fee, signer)
+}
+
+fn top_up_both_tx(
+  c: CampaignDatum,
+  amount: Int,
+  bounty_amount: Int,
+  fee: Int,
+  signer: ByteArray,
+) -> Transaction {
   Transaction {
     ..placeholder,
     inputs: [campaign_input(c)],
     reference_inputs: [settings_ref(False)],
     outputs: [
-      campaign_output(CampaignDatum { ..c, budget: c.budget + amount }),
-      tagged(key_output(treasury_key, reward(fee)), oref(1)),
+      campaign_output(
+        CampaignDatum {
+          ..c,
+          budget: c.budget + amount,
+          bounty_budget: c.bounty_budget + bounty_amount,
+        },
+      ),
+      fee_tagged(
+        key_output(
+          treasury_key,
+          holding(c.reward_policy, c.reward_name, fee, 0),
+        ),
+        own,
+        oref(1),
+      ),
     ],
     extra_signatories: [signer],
   }
 }
 
 fn top_up(c: CampaignDatum, amount: Int, tx: Transaction) -> Bool {
-  spend(Campaign(c), TopUp { cont_ix: 0, amount, fee_ix: 1 }, oref(1), tx)
+  top_up_both(c, amount, 0, tx)
+}
+
+fn top_up_both(
+  c: CampaignDatum,
+  amount: Int,
+  bounty_amount: Int,
+  tx: Transaction,
+) -> Bool {
+  spend(
+    Campaign(c),
+    TopUp { cont_ix: 0, amount, fee_ix: 1, bounty_amount },
+    oref(1),
+    tx,
+  )
 }
 
 test owner_tops_up_and_pays_the_fee() {
@@ -1648,7 +1893,12 @@ fn close_tx(c: CampaignDatum, signer: ByteArray) -> Transaction {
       tagged(
         Output {
           address: c.owner,
-          value: reward(c.budget),
+          value: holding(
+            c.reward_policy,
+            c.reward_name,
+            c.budget,
+            c.bounty_budget,
+          ),
           datum: NoDatum,
           reference_script: None,
         },
@@ -1863,7 +2113,11 @@ fn ada_create_tx(locked: Int, fee: Int) -> Transaction {
         datum: inline(Campaign(c)),
         reference_script: None,
       },
-      tagged(key_output(treasury_key, assets.from_lovelace(fee)), oref(7)),
+      fee_tagged(
+        key_output(treasury_key, assets.from_lovelace(fee)),
+        own,
+        oref(7),
+      ),
     ],
     mint: assets.from_asset(own, nft_name(c.id), 1),
     validity_range: interval.between(0, hour),
@@ -2510,7 +2764,7 @@ test fee_cannot_be_the_campaigns_own_output() fail {
   }
   spend(
     Campaign(c),
-    TopUp { cont_ix: 0, amount: 5_000, fee_ix: 0 },
+    TopUp { cont_ix: 0, amount: 5_000, fee_ix: 0, bounty_amount: 0 },
     oref(1),
     tx,
   )
@@ -2575,5 +2829,1765 @@ test create_fails_with_a_malformed_operator() fail {
   create_under(
     CampaignDatum { ..the_campaign(), operator: VerificationKey(#"b0b0") },
     default_params(),
+  )
+}
+
+// ------------------------------------------------------------------------------
+// Tests: bounties. Each rule is checked for a token reward and an ada reward.
+// ------------------------------------------------------------------------------
+
+const test_bounty = 8_000_000
+
+/// Bounties of 8 ada for every two leaves, paid beside a token reward.
+fn token_bounties() -> CampaignDatum {
+  CampaignDatum {
+    ..the_campaign(),
+    bounty: test_bounty,
+    bounty_batch: 2,
+    bounty_budget: 100_000_000,
+  }
+}
+
+/// The same bounties, held in the same lovelace as the reward.
+fn ada_bounties() -> CampaignDatum {
+  CampaignDatum {
+    ..token_bounties(),
+    reward_policy: assets.ada_policy_id,
+    reward_name: assets.ada_asset_name,
+  }
+}
+
+/// The output with `lovelace` taken out of it.
+fn less_ada(out: Output, lovelace: Int) -> Output {
+  Output {
+    ..out,
+    value: assets.add(
+      out.value,
+      assets.ada_policy_id,
+      assets.ada_asset_name,
+      -lovelace,
+    ),
+  }
+}
+
+/// The transaction with its first output replaced.
+fn with_first(tx: Transaction, first: Output) -> Transaction {
+  expect [_, ..rest] = tx.outputs
+  Transaction { ..tx, outputs: [first, ..rest] }
+}
+
+/// The transaction with `lovelace` taken out of its first output.
+fn skim(tx: Transaction, lovelace: Int) -> Transaction {
+  expect [first, ..] = tx.outputs
+  with_first(tx, less_ada(first, lovelace))
+}
+
+test shard_bounty_counts_full_and_partial_batches() {
+  and {
+    shard_bounty(8, 2, 1) == 8,
+    shard_bounty(8, 2, 2) == 8,
+    shard_bounty(8, 2, 3) == 16,
+    shard_bounty(8, 1, 3) == 24,
+    shard_bounty(8, 16, 2048) == 1_024,
+    shard_bounty(8, 5_000, 2048) == 8,
+    shard_bounty(0, 16, 2048) == 0,
+  }
+}
+
+// --- Creation ---
+
+/// Create `c` for the fee on its 10,000 budget alone: 200 units.
+fn create_bounties(c: CampaignDatum) -> Bool {
+  create(create_tx(c, c.budget, 200, False))
+}
+
+test create_with_bounties() {
+  create_bounties(token_bounties())
+}
+
+test create_in_ada_with_bounties() {
+  create_bounties(ada_bounties())
+}
+
+/// Create `c` holding exactly its budgets, less `missing` lovelace: the 2 ada
+/// deposit of these fixtures is left out.
+fn create_without_deposit(c: CampaignDatum, missing: Int) -> Bool {
+  create(skim(create_tx(c, c.budget, 200, False), 2_000_000 + missing))
+}
+
+test create_holding_exactly_the_bounty_budget() {
+  create_without_deposit(token_bounties(), 0)
+}
+
+test create_in_ada_holding_exactly_both_budgets() {
+  create_without_deposit(ada_bounties(), 0)
+}
+
+test create_fails_when_the_bounty_budget_is_short() fail {
+  create_without_deposit(token_bounties(), 1)
+}
+
+test create_in_ada_fails_when_the_budgets_overlap() fail {
+  // One lovelace would count as both reward and bounty.
+  create_without_deposit(ada_bounties(), 1)
+}
+
+test create_in_ada_with_bounties_still_charges_the_fee_on_the_budget() fail {
+  // 199 lovelace reach the treasury: one short of 2% of the 10,000 budget.
+  let c = ada_bounties()
+  let tx = create_tx(c, c.budget, 200, False)
+  expect [campaign, fee] = tx.outputs
+  create(Transaction { ..tx, outputs: [campaign, less_ada(fee, 2_000_001)] })
+}
+
+test create_in_ada_with_bounties_pays_the_fee_on_the_budget_only() {
+  // 200 lovelace reach the treasury, though the campaign also holds 100 ada
+  // of bounties.
+  let c = ada_bounties()
+  let tx = create_tx(c, c.budget, 200, False)
+  expect [campaign, fee] = tx.outputs
+  create(Transaction { ..tx, outputs: [campaign, less_ada(fee, 2_000_000)] })
+}
+
+test create_fails_with_a_negative_bounty() fail {
+  create_bounties(CampaignDatum { ..token_bounties(), bounty: -1 })
+}
+
+test create_with_a_bounty_of_zero() {
+  create_bounties(CampaignDatum { ..token_bounties(), bounty: 0 })
+}
+
+test create_fails_with_a_batch_of_zero() fail {
+  create_bounties(CampaignDatum { ..token_bounties(), bounty_batch: 0 })
+}
+
+test create_fails_with_a_negative_batch() fail {
+  create_bounties(CampaignDatum { ..token_bounties(), bounty_batch: -2 })
+}
+
+test create_fails_with_a_negative_bounty_budget() fail {
+  create_bounties(CampaignDatum { ..token_bounties(), bounty_budget: -1 })
+}
+
+test create_in_ada_fails_with_a_negative_bounty_budget() fail {
+  create_bounties(CampaignDatum { ..ada_bounties(), bounty_budget: -1 })
+}
+
+// --- Top-up ---
+
+/// Top up by the two amounts, paying `fee` from the owner.
+fn top_up_bounties(
+  c: CampaignDatum,
+  amount: Int,
+  bounty_amount: Int,
+  fee: Int,
+) -> Bool {
+  top_up_both(
+    c,
+    amount,
+    bounty_amount,
+    top_up_both_tx(c, amount, bounty_amount, fee, owner_key),
+  )
+}
+
+/// Top up bounties alone, with no fee output at all.
+fn top_up_bounties_only(c: CampaignDatum, short: Int) -> Bool {
+  let tx = top_up_both_tx(c, 0, 5_000_000, 0, owner_key)
+  expect [cont, _] = tx.outputs
+  top_up_both(
+    c,
+    0,
+    5_000_000,
+    Transaction { ..tx, outputs: [less_ada(cont, short)] },
+  )
+}
+
+test top_up_bounties_without_a_fee() {
+  top_up_bounties_only(token_bounties(), 0)
+}
+
+test top_up_bounties_without_a_fee_in_ada() {
+  top_up_bounties_only(ada_bounties(), 0)
+}
+
+test top_up_fails_when_the_bounty_is_short() fail {
+  top_up_bounties_only(token_bounties(), 1)
+}
+
+test top_up_in_ada_fails_when_the_bounty_is_short() fail {
+  top_up_bounties_only(ada_bounties(), 1)
+}
+
+test top_up_both_budgets() {
+  top_up_bounties(token_bounties(), 5_000, 5_000_000, 100)
+}
+
+test top_up_both_budgets_in_ada() {
+  top_up_bounties(ada_bounties(), 5_000, 5_000_000, 100)
+}
+
+test top_up_both_still_charges_the_fee_on_the_reward() fail {
+  top_up_bounties(token_bounties(), 5_000, 5_000_000, 99)
+}
+
+test top_up_both_in_ada_fails_when_either_amount_is_missing() fail {
+  let c = ada_bounties()
+  top_up_both(
+    c,
+    5_000,
+    5_000_000,
+    skim(top_up_both_tx(c, 5_000, 5_000_000, 100, owner_key), 5_000),
+  )
+}
+
+test top_up_fails_with_two_zero_amounts() fail {
+  top_up_bounties(token_bounties(), 0, 0, 0)
+}
+
+test top_up_cannot_turn_bounties_into_rewards() fail {
+  // One more lovelace goes in, and the fee is even paid.
+  top_up_bounties(ada_bounties(), 5_000, -4_999, 100)
+}
+
+test top_up_cannot_take_bounties_out_beside_a_token_reward() fail {
+  top_up_bounties(token_bounties(), 5_000, -4_999, 100)
+}
+
+test top_up_cannot_turn_rewards_into_bounties() fail {
+  top_up_bounties(ada_bounties(), -4_999, 5_000, 0)
+}
+
+test top_up_cannot_take_rewards_out_beside_a_bounty() fail {
+  top_up_bounties(token_bounties(), -5_000, 5_000_000, 0)
+}
+
+test bounty_money_cannot_be_recorded_as_reward() fail {
+  // The redeemer says 5,000 lovelace of bounty, which owes no fee; the datum
+  // adds them to the reward budget.
+  let c = ada_bounties()
+  top_up_both(c, 0, 5_000, top_up_both_tx(c, 5_000, 0, 0, owner_key))
+}
+
+test stranger_cannot_top_up_bounties() fail {
+  let c = token_bounties()
+  top_up_both(c, 0, 5_000_000, top_up_both_tx(c, 0, 5_000_000, 0, stranger_key))
+}
+
+/// Top up bounties, with the continuation stating `next` instead.
+fn top_up_stating(next: CampaignDatum) -> Bool {
+  let c = token_bounties()
+  let tx = top_up_both_tx(c, 0, 5_000_000, 0, owner_key)
+  expect [cont, ..] = tx.outputs
+  top_up_both(
+    c,
+    0,
+    5_000_000,
+    with_first(tx, Output { ..cont, datum: inline(Campaign(next)) }),
+  )
+}
+
+test top_up_stating_helper_accepts_the_exact_datum() {
+  top_up_stating(
+    CampaignDatum { ..token_bounties(), bounty_budget: 105_000_000 },
+  )
+}
+
+test top_up_cannot_change_the_bounty() fail {
+  top_up_stating(
+    CampaignDatum {
+      ..token_bounties(),
+      bounty_budget: 105_000_000,
+      bounty: test_bounty + 1,
+    },
+  )
+}
+
+test top_up_cannot_change_the_batch() fail {
+  top_up_stating(
+    CampaignDatum {
+      ..token_bounties(),
+      bounty_budget: 105_000_000,
+      bounty_batch: 1,
+    },
+  )
+}
+
+// --- Posting: shard A has 3 leaves (two batches), shard B has 2 (one) ---
+
+fn post_bounties(c: CampaignDatum) -> Bool {
+  post(c, two_specs(), post_tx(c, two_specs()))
+}
+
+test post_funds_each_shards_bounties() {
+  let c = token_bounties()
+  expect [cont, a, b] = post_tx(c, two_specs()).outputs
+  and {
+    post_bounties(c),
+    assets.lovelace_of(cont.value) == 2_000_000 + 76_000_000,
+    assets.lovelace_of(a.value) == 2_000_000 + 16_000_000,
+    assets.lovelace_of(b.value) == 2_000_000 + 8_000_000,
+  }
+}
+
+test post_funds_each_shards_bounties_in_ada() {
+  post_bounties(ada_bounties())
+}
+
+test post_with_exactly_the_bounties_needed() {
+  post_bounties(CampaignDatum { ..token_bounties(), bounty_budget: 24_000_000 })
+}
+
+test post_fails_beyond_the_bounty_budget() fail {
+  post_bounties(CampaignDatum { ..token_bounties(), bounty_budget: 23_999_999 })
+}
+
+test post_in_ada_fails_beyond_the_bounty_budget() fail {
+  // The campaign's 1,000 unallocated reward and its deposit cannot stand in.
+  post_bounties(CampaignDatum { ..ada_bounties(), bounty_budget: 23_999_999 })
+}
+
+/// Post with `missing` lovelace taken out of the campaign's continuation and
+/// out of the first shard.
+fn post_short(c: CampaignDatum, from_campaign: Int, from_shard: Int) -> Bool {
+  let tx = post_tx(c, two_specs())
+  expect [cont, a, b] = tx.outputs
+  post(
+    c,
+    two_specs(),
+    Transaction {
+      ..tx,
+      outputs: [less_ada(cont, from_campaign), less_ada(a, from_shard), b],
+    },
+  )
+}
+
+test post_with_a_shard_holding_exactly_its_bounties() {
+  post_short(token_bounties(), 0, 2_000_000)
+}
+
+test post_in_ada_with_a_shard_holding_exactly_its_funds() {
+  post_short(ada_bounties(), 0, 2_000_000)
+}
+
+test post_fails_when_a_shards_bounties_are_short() fail {
+  post_short(token_bounties(), 0, 2_000_001)
+}
+
+test post_in_ada_fails_when_a_shards_bounties_are_short() fail {
+  post_short(ada_bounties(), 0, 2_000_001)
+}
+
+test post_cannot_skim_the_bounty_budget() fail {
+  post_short(token_bounties(), 1, 0)
+}
+
+test post_in_ada_cannot_skim_the_bounty_budget() fail {
+  post_short(ada_bounties(), 1, 0)
+}
+
+/// Post one shard (A), stating the given bounty budget and shard datum, with
+/// values that match what the two datums say.
+fn post_stating(
+  bounty_budget: Int,
+  change: fn(ShardDatum) -> ShardDatum,
+) -> Bool {
+  let c = token_bounties()
+  let specs = [spec_of(leaves_a())]
+  let tx = post_tx(c, specs)
+  let d = shard_of(c, 0, spec_of(leaves_a()), post_hi + c.window)
+  let next = CampaignDatum { ..c, budget: 4_000, next_epoch: 1, bounty_budget }
+  post(
+    c,
+    specs,
+    Transaction {
+      ..tx,
+      outputs: [campaign_output(next), shard_output(change(d), 6_000)],
+    },
+  )
+}
+
+test post_stating_helper_accepts_the_exact_datums() {
+  post_stating(84_000_000, fn(d) { d })
+}
+
+test post_fails_when_the_bounty_budget_is_not_lowered() fail {
+  post_stating(100_000_000, fn(d) { d })
+}
+
+test post_fails_when_the_bounty_budget_is_lowered_too_far() fail {
+  post_stating(83_999_999, fn(d) { d })
+}
+
+test post_fails_with_too_few_bounties_in_the_shard() fail {
+  post_stating(84_000_000, fn(d) { ShardDatum { ..d, bounty_left: 8_000_000 } })
+}
+
+test post_fails_with_too_many_bounties_in_the_shard() fail {
+  post_stating(
+    84_000_000,
+    fn(d) { ShardDatum { ..d, bounty_left: 24_000_000 } },
+  )
+}
+
+test post_fails_with_another_bounty_in_the_shard() fail {
+  post_stating(84_000_000, fn(d) { ShardDatum { ..d, bounty: 16_000_000 } })
+}
+
+test post_fails_with_another_batch_in_the_shard() fail {
+  post_stating(84_000_000, fn(d) { ShardDatum { ..d, bounty_batch: 1 } })
+}
+
+// --- Claiming ---
+
+/// Shard A of `c`: three leaves, so two bounties of 8 ada.
+fn bounty_shard(c: CampaignDatum) -> ShardDatum {
+  shard_of(c, 0, spec_of(leaves_a()), post_hi + 2 * hour)
+}
+
+fn items_a(positions: List<Int>) -> List<ClaimItem> {
+  list.map(positions, fn(position) { item(leaves_a(), position) })
+}
+
+/// Claim `positions` of shard A from `d`. The claimer takes `extra` lovelace
+/// more than the fixture's continuation allows (less, when negative).
+fn claim_taking(d: ShardDatum, positions: List<Int>, extra: Int) -> Bool {
+  let items = items_a(positions)
+  claim(d, items, skim(claim_tx(d, items, d.claimable_at), extra))
+}
+
+/// Claim `positions` with the continuation stating `bounty_left`, and holding
+/// what that datum says.
+fn claim_stating(d: ShardDatum, positions: List<Int>, bounty_left: Int) -> Bool {
+  let items = items_a(positions)
+  let next = ShardDatum { ..after_claims(d, items), bounty_left }
+  claim(
+    d,
+    items,
+    with_first(
+      claim_tx(d, items, d.claimable_at),
+      shard_output(next, next.remaining),
+    ),
+  )
+}
+
+test a_full_batch_takes_the_bounty() {
+  let d = bounty_shard(token_bounties())
+  and {
+    claim_taking(d, [0, 1], 0),
+    claim_stating(d, [0, 1], 8_000_000),
+  }
+}
+
+test a_full_batch_takes_the_bounty_in_ada() {
+  let d = bounty_shard(ada_bounties())
+  and {
+    claim_taking(d, [0, 1], 0),
+    claim_stating(d, [0, 1], 8_000_000),
+  }
+}
+
+test a_full_batch_cannot_take_more_than_the_bounty() fail {
+  claim_taking(bounty_shard(token_bounties()), [0, 1], 1)
+}
+
+test a_full_batch_in_ada_cannot_take_more_than_the_bounty() fail {
+  claim_taking(bounty_shard(ada_bounties()), [0, 1], 1)
+}
+
+test a_short_batch_is_valid_and_takes_nothing() {
+  let d = bounty_shard(token_bounties())
+  claim_taking(d, [0], 0) && claim_stating(d, [0], 16_000_000)
+}
+
+test a_short_batch_is_valid_and_takes_nothing_in_ada() {
+  let d = bounty_shard(ada_bounties())
+  claim_taking(d, [0], 0) && claim_stating(d, [0], 16_000_000)
+}
+
+test a_short_batch_cannot_take_a_lovelace() fail {
+  claim_taking(bounty_shard(token_bounties()), [0], 1)
+}
+
+test a_short_batch_in_ada_cannot_take_a_lovelace() fail {
+  claim_taking(bounty_shard(ada_bounties()), [0], 1)
+}
+
+test a_short_batch_cannot_lower_the_bounties_left() fail {
+  claim_stating(bounty_shard(token_bounties()), [0], 8_000_000)
+}
+
+test a_short_batch_in_ada_cannot_lower_the_bounties_left() fail {
+  claim_stating(bounty_shard(ada_bounties()), [0], 8_000_000)
+}
+
+/// Shard A with leaves 0 and 1 paid in one batch: one leaf and one bounty left.
+fn nearly_finished(c: CampaignDatum) -> ShardDatum {
+  after_claims(bounty_shard(c), items_a([0, 1]))
+}
+
+test the_claim_that_finishes_a_shard_takes_the_bounty() {
+  let d = nearly_finished(token_bounties())
+  and {
+    d.bounty_left == 8_000_000,
+    claim_taking(d, [2], 0),
+    claim_stating(d, [2], 0),
+  }
+}
+
+test the_claim_that_finishes_a_shard_takes_the_bounty_in_ada() {
+  let d = nearly_finished(ada_bounties())
+  claim_taking(d, [2], 0) && claim_stating(d, [2], 0)
+}
+
+test the_finishing_claim_cannot_take_more() fail {
+  claim_taking(nearly_finished(token_bounties()), [2], 1)
+}
+
+test the_finishing_claim_in_ada_cannot_take_more() fail {
+  claim_taking(nearly_finished(ada_bounties()), [2], 1)
+}
+
+test a_batch_that_also_finishes_the_shard_takes_one_bounty() {
+  let d = bounty_shard(token_bounties())
+  claim_taking(d, [0, 1, 2], 0) && claim_stating(d, [0, 1, 2], 8_000_000)
+}
+
+test a_batch_that_also_finishes_the_shard_cannot_take_two() fail {
+  claim_stating(bounty_shard(token_bounties()), [0, 1, 2], 0)
+}
+
+test a_batch_in_ada_that_also_finishes_the_shard_cannot_take_two() fail {
+  claim_stating(bounty_shard(ada_bounties()), [0, 1, 2], 0)
+}
+
+test a_qualifying_claimer_may_leave_the_bounty_in_the_shard() {
+  // Declined: the datum falls, the lovelace stays until a reclaim returns
+  // it to the funder.
+  let token = bounty_shard(token_bounties())
+  let ada = bounty_shard(ada_bounties())
+  and {
+    claim_taking(token, [0, 1], -test_bounty),
+    claim_taking(ada, [0, 1], -test_bounty),
+    // Or take a part of it.
+    claim_taking(token, [0, 1], -1),
+  }
+}
+
+test a_declined_bounty_must_still_be_recorded() fail {
+  // Otherwise it would depend on the claimer, not on the claim, what the next
+  // shard datum is.
+  claim_stating(bounty_shard(token_bounties()), [0, 1], 16_000_000)
+}
+
+test a_declined_bounty_cannot_be_taken_later() fail {
+  // The shard still holds the 8 ada of a declined bounty. A short batch next
+  // tries to collect them. The next claim is leaf 2 of a shard with leaf 0
+  // still open, so it earns nothing.
+  let d = ShardDatum {
+    ..after_claims(bounty_shard(token_bounties()), items_a([1])),
+    bounty_left: 8_000_000,
+  }
+  let items = items_a([2])
+  let tx = claim_tx(d, items, d.claimable_at)
+  expect [input] = tx.inputs
+  let kept = Input { ..input, output: less_ada(input.output, -test_bounty) }
+  claim(d, items, Transaction { ..tx, inputs: [kept] })
+}
+
+test a_shard_out_of_bounties_still_pays_rewards() {
+  // Posting funds every bounty a shard can owe, so this takes a shard the
+  // engine never makes. A reward is paid all the same.
+  let token = ShardDatum { ..bounty_shard(token_bounties()), bounty_left: 0 }
+  let ada = ShardDatum {
+    ..bounty_shard(ada_bounties()),
+    bounty_left: test_bounty - 1,
+  }
+  and {
+    claim_taking(token, [0, 1], 0),
+    claim_stating(token, [0, 1], 0),
+    claim_taking(ada, [0, 1], 0),
+    claim_stating(ada, [0, 1], test_bounty - 1),
+  }
+}
+
+test a_bounty_the_shard_cannot_cover_is_not_taken_in_part() fail {
+  claim_taking(
+    ShardDatum {
+      ..bounty_shard(token_bounties()),
+      bounty_left: test_bounty - 1,
+    },
+    [0, 1],
+    1,
+  )
+}
+
+test a_bounty_is_never_paid_out_of_an_ada_reward() fail {
+  // A shard the engine never makes: its datum promises two bounties and it
+  // holds one. Taking that one would leave the last leaf's 1,000 lovelace to
+  // stand in for the second bounty.
+  let d = bounty_shard(ada_bounties())
+  let items = items_a([0, 1])
+  let tx = claim_tx(d, items, d.claimable_at)
+  expect [input] = tx.inputs
+  let bare = Input { ..input, output: less_ada(input.output, 10_000_000) }
+  claim(d, items, skim(Transaction { ..tx, inputs: [bare] }, 10_000_000))
+}
+
+test a_claim_in_ada_works_down_to_the_last_lovelace() {
+  // A shard without any deposit: rewards and bounties account for all of it.
+  let d = bounty_shard(ada_bounties())
+  let items = items_a([0, 1])
+  let tx = claim_tx(d, items, d.claimable_at)
+  expect [input] = tx.inputs
+  let bare = Input { ..input, output: less_ada(input.output, 2_000_000) }
+  claim(d, items, skim(Transaction { ..tx, inputs: [bare] }, 2_000_000))
+}
+
+/// Claim leaf 2 twice in one batch. The continuation states the bitmap that
+/// adding the leaf's bit twice would give (0x20 + 0x20), so only the check that
+/// the bit is still clear stands in the way.
+fn claim_leaf_2_twice(d: ShardDatum) -> Bool {
+  let items = items_a([2, 2])
+  let next = ShardDatum { ..after_claims(d, items), claimed: #"40" }
+  claim(
+    d,
+    items,
+    with_first(
+      claim_tx(d, items, d.claimable_at),
+      shard_output(next, next.remaining),
+    ),
+  )
+}
+
+test a_leaf_listed_twice_does_not_fill_a_batch() fail {
+  claim_leaf_2_twice(bounty_shard(token_bounties()))
+}
+
+test a_leaf_listed_twice_does_not_fill_a_batch_in_ada() fail {
+  claim_leaf_2_twice(bounty_shard(ada_bounties()))
+}
+
+test a_leaf_of_zero_does_not_fill_a_batch() fail {
+  // The operator's own tree holds a leaf worth nothing.
+  let leaves = [
+    merkle.Leaf {
+      index: 0,
+      beneficiary: VerificationKey(alice_key),
+      amount: 3_000,
+    },
+    merkle.Leaf { index: 1, beneficiary: VerificationKey(bob_key), amount: 0 },
+    merkle.Leaf {
+      index: 2,
+      beneficiary: VerificationKey(bob_key),
+      amount: 2_000,
+    },
+  ]
+  let d = shard_of(token_bounties(), 0, spec_of(leaves), post_hi + 2 * hour)
+  let items = [item(leaves, 0), item(leaves, 1)]
+  claim(d, items, claim_tx(d, items, d.claimable_at))
+}
+
+test a_claim_with_a_bounty_still_refuses_other_scripts() fail {
+  let d = bounty_shard(token_bounties())
+  let items = items_a([0, 1])
+  let tx = claim_tx(d, items, d.claimable_at)
+  claim(
+    d,
+    items,
+    Transaction { ..tx, inputs: [other_deployments_shard(d), ..tx.inputs] },
+  )
+}
+
+test a_bounty_of_zero_changes_nothing() {
+  let d = bounty_shard(CampaignDatum { ..token_bounties(), bounty: 0 })
+  and {
+    d.bounty_left == 0,
+    claim_taking(d, [0, 1], 0),
+    claim_stating(d, [0, 1], 0),
+  }
+}
+
+test a_bounty_of_zero_pays_nothing() fail {
+  claim_taking(
+    bounty_shard(CampaignDatum { ..token_bounties(), bounty: 0 }),
+    [0, 1],
+    1,
+  )
+}
+
+// --- Several shards in one claim ---
+
+/// Claim from shards A and B of `c` at once. The claimer takes `extra_a` and
+/// `extra_b` lovelace more than each fixture continuation allows.
+fn claim_two(
+  c: CampaignDatum,
+  positions_a: List<Int>,
+  positions_b: List<Int>,
+  extra_a: Int,
+  extra_b: Int,
+) -> Bool {
+  let a = bounty_shard(c)
+  let b = shard_of(c, 1, spec_of(leaves_b()), post_hi + 2 * hour)
+  let a_items = items_a(positions_a)
+  let b_items = list.map(
+    positions_b,
+    fn(position) { item(leaves_b(), position) },
+  )
+  let a_tx = skim(claim_tx(a, a_items, a.claimable_at), extra_a)
+  let b_tx = skim(claim_tx(b, b_items, b.claimable_at), extra_b)
+  let tx = Transaction {
+    ..a_tx,
+    inputs: [shard_input(a, 3), shard_input(b, 4)],
+    outputs: list.concat(a_tx.outputs, b_tx.outputs),
+  }
+  and {
+    spend(Shard(a), Claim { cont_ix: 0, claims: a_items }, oref(3), tx),
+    spend(
+      Shard(b),
+      Claim { cont_ix: list.length(a_tx.outputs), claims: b_items },
+      oref(4),
+      tx,
+    ),
+  }
+}
+
+test two_shards_each_pay_their_own_bounty() {
+  claim_two(token_bounties(), [0, 1], [0, 1], 0, 0) && claim_two(
+    ada_bounties(),
+    [0, 1],
+    [0, 1],
+    0,
+    0,
+  )
+}
+
+test two_short_batches_in_one_transaction_are_valid() {
+  claim_two(token_bounties(), [0], [0], 0, 0) && claim_two(
+    ada_bounties(),
+    [0],
+    [0],
+    0,
+    0,
+  )
+}
+
+test two_short_batches_do_not_add_up_to_a_bounty() fail {
+  claim_two(token_bounties(), [0], [0], test_bounty, 0)
+}
+
+test two_short_batches_in_ada_do_not_add_up_to_a_bounty() fail {
+  claim_two(ada_bounties(), [0], [0], 0, test_bounty)
+}
+
+test one_shards_batch_does_not_qualify_another() fail {
+  claim_two(token_bounties(), [0, 1, 2], [0], 0, 1)
+}
+
+test one_shards_surplus_cannot_cover_another() fail {
+  // A leaves its own bounty in place, B takes two.
+  claim_two(token_bounties(), [0, 1], [0, 1], -test_bounty, test_bounty)
+}
+
+// --- Veto, reclaim and close return the bounties ---
+
+/// Veto shard A, with `short` lovelace missing from the refund.
+fn veto_short(c: CampaignDatum, short: Int) -> Bool {
+  let d = bounty_shard(c)
+  veto(
+    d,
+    skim(
+      refund_tx(d, d.remaining, post_hi, d.claimable_at, guardian_key),
+      short,
+    ),
+  )
+}
+
+test veto_returns_the_bounties() {
+  veto_short(token_bounties(), 0) && veto_short(ada_bounties(), 0)
+}
+
+test veto_fails_when_the_bounties_are_short() fail {
+  veto_short(token_bounties(), 1)
+}
+
+test veto_in_ada_fails_when_the_bounties_are_short() fail {
+  veto_short(ada_bounties(), 1)
+}
+
+/// Reclaim shard A after its first batch, with `short` lovelace missing.
+fn reclaim_short(c: CampaignDatum, short: Int) -> Bool {
+  let d = nearly_finished(c)
+  reclaim(
+    d,
+    skim(
+      refund_tx(
+        d,
+        d.remaining,
+        d.claim_deadline,
+        d.claim_deadline + hour,
+        stranger_key,
+      ),
+      short,
+    ),
+  )
+}
+
+test reclaim_returns_the_unspent_bounties() {
+  reclaim_short(token_bounties(), 0) && reclaim_short(ada_bounties(), 0)
+}
+
+test reclaim_fails_when_the_bounties_are_short() fail {
+  reclaim_short(token_bounties(), 1)
+}
+
+test reclaim_in_ada_fails_when_the_bounties_are_short() fail {
+  reclaim_short(ada_bounties(), 1)
+}
+
+test close_returns_the_bounty_budget() {
+  let token = token_bounties()
+  let ada = ada_bounties()
+  close(token, close_tx(token, owner_key)) && close(
+    ada,
+    close_tx(ada, owner_key),
+  )
+}
+
+test close_fails_when_the_bounty_budget_is_short() fail {
+  let c = token_bounties()
+  close(c, skim(close_tx(c, owner_key), 1))
+}
+
+test close_in_ada_fails_when_the_bounty_budget_is_short() fail {
+  let c = ada_bounties()
+  close(c, skim(close_tx(c, owner_key), 1))
+}
+
+// --- Property: a shard's claims never take more than its bounties ---
+
+/// A random shard, its batch size, the claim each leaf belongs to, and
+/// whether the reward is ada.
+type Run {
+  leaves: List<merkle.Leaf>,
+  batch: Int,
+  groups: List<Int>,
+  /// Claims after this one never happen.
+  last: Int,
+  in_ada: Bool,
+  min_leaf: Int,
+}
+
+fn any_run() -> Fuzzer<Run> {
+  let leaves <- fuzz.and_then(merkle.any_leaves(10))
+  let n = list.length(leaves)
+  fuzz.map5(
+    fuzz.int_between(1, 5),
+    fuzz.list_between(fuzz.int_between(0, 5), n, n),
+    fuzz.int_between(2, 5),
+    fuzz.bool(),
+    // Amounts run from 1 to 10^12: from every leaf counting to almost none.
+    fuzz.int_between(1, 1_000_000_000_000),
+    fn(batch, groups, last, in_ada, min_leaf) {
+      Run { leaves, batch, groups, last, in_ada, min_leaf }
+    },
+  )
+}
+
+/// Submit claims `k` to `last` in turn. Each must pass, and must fail when it
+/// takes one lovelace more. Returns the final shard, the bounties taken
+/// (measured in lovelace leaving the shard), and whether all went as expected.
+fn run_claims(
+  run: Run,
+  k: Int,
+  d: ShardDatum,
+  taken: Int,
+  ok: Bool,
+) -> (ShardDatum, Int, Bool) {
+  if k > run.last {
+    (d, taken, ok)
+  } else {
+    let items = list.indexed_map(run.groups, fn(i, group) { (i, group) })
+      |> list.filter(fn(entry) { entry.2nd == k })
+      |> list.map(fn(entry) { item(run.leaves, entry.1st) })
+    when items is {
+      [] -> run_claims(run, k + 1, d, taken, ok)
+      _ -> {
+        let tx = claim_tx(d, items, d.claimable_at)
+        expect [input] = tx.inputs
+        expect [cont, ..] = tx.outputs
+        let next = after_claims(d, items)
+        let left_shard = assets.lovelace_of(input.output.value) - assets.lovelace_of(
+          cont.value,
+        )
+        let bounty = if run.in_ada {
+          left_shard - ( d.remaining - next.remaining )
+        } else {
+          left_shard
+        }
+        // Posting funded enough: a claim that earns a bounty gets it.
+        let counted = list.count(items, fn(it) { it.amount >= run.min_leaf })
+        let earned = or {
+          next.remaining == 0 && counted > 0,
+          counted >= run.batch,
+        }
+        run_claims(run, k + 1, next, taken + bounty, and {
+            ok,
+            claim(d, items, tx),
+            !claim(d, items, skim(tx, 1)),
+            earned == ( bounty == test_bounty ),
+            earned || bounty == 0,
+          })
+      }
+    }
+  }
+}
+
+test prop_no_sequence_of_claims_takes_more_than_the_shards_bounties(
+  run via any_run(),
+) {
+  let c = if run.in_ada {
+    ada_bounties()
+  } else {
+    token_bounties()
+  }
+  let d = shard_of(
+    CampaignDatum { ..c, bounty_batch: run.batch, min_leaf: run.min_leaf },
+    0,
+    spec_of(run.leaves),
+    post_hi + 2 * hour,
+  )
+  let (end, taken, ok) = run_claims(run, 0, d, 0, True)
+  and {
+    ok,
+    taken <= d.bounty_left,
+    end.bounty_left == d.bounty_left - taken,
+    end.bounty_left >= 0,
+    end.remaining >= 0,
+  }
+}
+
+// ------------------------------------------------------------------------------
+// Measurements: claims with a bounty from a full shard of 2,048 leaves, so
+// proofs of 11 steps. The transactions are constants, built at compile time:
+// what `aiken check` reports for these tests is the claim's own cost.
+// ------------------------------------------------------------------------------
+
+const full_leaves: List<merkle.Leaf> =
+  list.map(
+    list.range(0, max_leaves - 1),
+    fn(i) {
+      merkle.Leaf {
+        index: i,
+        beneficiary: VerificationKey(
+          blake2b_224(bytearray.from_int_big_endian(i, 4)),
+        ),
+        amount: 1_000_000 + i,
+      }
+    },
+  )
+
+const full_spec: ShardSpec = spec_of(full_leaves)
+
+const full_level: List<(ByteArray, Int)> = merkle.leaf_level(full_leaves)
+
+/// A claim as the script receives it: the datum and redeemer still raw.
+type Measured {
+  datum: Data,
+  redeemer: Data,
+  tx: Transaction,
+}
+
+/// The first claim on a full shard of `c`, for its first `n` leaves. The
+/// submitter's wallet pays in and takes change, as in a real transaction.
+fn measured_claim(c: CampaignDatum, n: Int) -> Measured {
+  let d = shard_of(
+    CampaignDatum {
+      ..c,
+      bounty: 30_000_000,
+      bounty_batch: 16,
+      min_leaf: 1_000_000,
+    },
+    0,
+    full_spec,
+    post_hi + 2 * hour,
+  )
+  let items = list.take(full_leaves, n)
+    |> list.map(
+        fn(leaf) {
+          ClaimItem {
+            index: leaf.index,
+            beneficiary: leaf.beneficiary,
+            amount: leaf.amount,
+            proof: merkle.proof_of(full_level, leaf.index),
+          }
+        },
+      )
+  let tx = claim_tx(d, items, d.claimable_at)
+  let wallet = key_output(stranger_key, assets.from_lovelace(100_000_000))
+  Measured {
+    datum: Shard(d),
+    redeemer: Claim { cont_ix: 0, claims: items },
+    tx: Transaction {
+      ..tx,
+      inputs: list.push(
+        tx.inputs,
+        Input { output_reference: oref(2), output: wallet },
+      ),
+      outputs: list.concat(tx.outputs, [wallet]),
+      fee: 1_500_000,
+      extra_signatories: [stranger_key],
+    },
+  }
+}
+
+fn run_measured(m: Measured) -> Bool {
+  expect datum: EngineDatum = m.datum
+  expect redeemer: SpendAction = m.redeemer
+  spend(datum, redeemer, oref(3), m.tx)
+}
+
+const token_claim_of_16: Measured = measured_claim(token_bounties(), 16)
+
+const ada_claim_of_16: Measured = measured_claim(ada_bounties(), 16)
+
+test measure_16_leaves_of_a_full_shard() {
+  run_measured(token_claim_of_16)
+}
+
+test measure_16_leaves_of_a_full_shard_in_ada() {
+  run_measured(ada_claim_of_16)
+}
+
+// ------------------------------------------------------------------------------
+// Tests: a second review, by an AI agent. Exploits it showed are now refused or
+// earn nothing; what the engine does not prevent says so in its name.
+// ------------------------------------------------------------------------------
+
+fn mint_other(redeemer: MintAction, tx: Transaction) -> Bool {
+  engine.mint(
+    test_settings_policy,
+    test_settings_name,
+    other_vesting,
+    redeemer,
+    other_engine,
+    tx,
+  )
+}
+
+/// One seed creates a campaign in two deployments. The second deployment's fee
+/// is output `fee_ix`; output 3 is a fee of its own.
+fn create_in_two_deployments(fee_ix: Int) -> Bool {
+  let c = the_campaign()
+  let tx = create_tx(c, 10_000, 200, False)
+  expect [campaign, fee] = tx.outputs
+  let twin = Output {
+    ..campaign,
+    address: address.from_script(other_engine),
+    value: reward(10_000) |> assets.add(other_engine, nft_name(c.id), 1),
+  }
+  let both = Transaction {
+    ..tx,
+    outputs: [
+      campaign,
+      fee,
+      twin,
+      fee_tagged(key_output(treasury_key, reward(200)), other_engine, oref(7)),
+    ],
+    mint: tx.mint |> assets.add(other_engine, nft_name(c.id), 1),
+  }
+  create(both) && mint_other(
+    CreateCampaign { seed: oref(7), out_ix: 2, fee_ix },
+    both,
+  )
+}
+
+test review_two_creations_pay_a_fee_each() {
+  create_in_two_deployments(3)
+}
+
+test review_one_fee_cannot_pay_for_two_creations() fail {
+  create_in_two_deployments(1)
+}
+
+/// Post an epoch whose claims stay open for `period` before the deadline.
+fn post_with_claim_period(period: Int) -> Bool {
+  let c = the_campaign()
+  let late = CampaignDatum { ..c, claim_deadline: post_hi + c.window + period }
+  post(late, two_specs(), post_tx(late, two_specs()))
+}
+
+test review_cannot_post_one_ms_before_the_deadline() fail {
+  post_with_claim_period(1)
+}
+
+test post_with_a_claim_period_of_one_window() {
+  post_with_claim_period(2 * hour)
+}
+
+test post_fails_with_a_claim_period_shorter_than_the_window() fail {
+  post_with_claim_period(2 * hour - 1)
+}
+
+/// Create with other times. The creation's upper bound is `hour`.
+fn create_timed(c: CampaignDatum) -> Bool {
+  create(create_tx(c, 10_000, 200, False))
+}
+
+test review_cannot_create_with_a_deadline_that_never_comes() fail {
+  create_timed(
+    CampaignDatum {
+      ..the_campaign(),
+      claim_deadline: 1_000_000_000_000_000_000_000_000_000_000,
+      vest_duration: 1_000_000_000_000_000_000_000_000_000_000,
+    },
+  )
+}
+
+test create_with_every_time_at_its_cap() {
+  create_timed(
+    CampaignDatum {
+      ..the_campaign(),
+      window: max_window,
+      vest_duration: max_vest_duration,
+      recovery_grace: max_recovery_grace,
+      claim_deadline: hour + max_campaign_length,
+    },
+  )
+}
+
+test create_fails_with_a_claim_deadline_past_its_cap() fail {
+  create_timed(
+    CampaignDatum {
+      ..the_campaign(),
+      claim_deadline: hour + max_campaign_length + 1,
+    },
+  )
+}
+
+test create_fails_with_a_window_past_its_cap() fail {
+  create_timed(
+    CampaignDatum {
+      ..the_campaign(),
+      window: max_window + 1,
+      claim_deadline: hour + max_campaign_length,
+    },
+  )
+}
+
+test create_fails_with_a_vest_duration_past_its_cap() fail {
+  create_timed(
+    CampaignDatum { ..the_campaign(), vest_duration: max_vest_duration + 1 },
+  )
+}
+
+test create_fails_with_a_recovery_grace_past_its_cap() fail {
+  create_timed(
+    CampaignDatum { ..the_campaign(), recovery_grace: max_recovery_grace + 1 },
+  )
+}
+
+test create_with_just_room_for_one_epoch() {
+  // Two windows of 2 hours after the upper bound, and a millisecond.
+  create_timed(CampaignDatum { ..the_campaign(), claim_deadline: 5 * hour + 1 })
+}
+
+test create_fails_without_room_for_one_epoch() fail {
+  create_timed(CampaignDatum { ..the_campaign(), claim_deadline: 5 * hour })
+}
+
+/// Create a campaign whose output carries the given stake credential.
+fn create_staked(stake_credential: Option<address.StakeCredential>) -> Bool {
+  let c = the_campaign()
+  let tx = create_tx(c, 10_000, 200, False)
+  expect [campaign, fee] = tx.outputs
+  let staked = Output {
+    ..campaign,
+    address: Address { payment_credential: Script(own), stake_credential },
+  }
+  create(Transaction { ..tx, outputs: [staked, fee] })
+}
+
+test create_at_a_staked_address() {
+  create_staked(Some(Inline(VerificationKey(owner_key))))
+}
+
+test review_cannot_create_at_a_pointer_address() fail {
+  create_staked(
+    Some(
+      address.Pointer {
+        slot_number: 1,
+        transaction_index: 2,
+        certificate_index: 3,
+      },
+    ),
+  )
+}
+
+test create_fails_at_a_malformed_stake_address() fail {
+  create_staked(Some(Inline(VerificationKey(#"a0a0"))))
+}
+
+// Output-index overlap: one vesting output, every pair of indices.
+test review_no_index_pair_shares_a_vesting_output(
+  ixs via fuzz.both(fuzz.int_between(-2, 5), fuzz.int_between(-2, 5)),
+) fail {
+  let (ia, ib) = ixs
+  let a = shard_a()
+  let b = ShardDatum { ..a, shard: 1 }
+  let items = [item(leaves_a(), 0)]
+  let an = after_claims(a, items)
+  let bn = after_claims(b, items)
+  let tx = Transaction {
+    ..placeholder,
+    inputs: [shard_input(a, 3), shard_input(b, 4)],
+    outputs: [
+      shard_output(bn, bn.remaining),
+      shard_output(an, an.remaining),
+      vesting_output(lock_of(a, item(leaves_a(), 0)), 3_000),
+      shard_output(bn, bn.remaining),
+      shard_output(an, an.remaining),
+    ],
+    validity_range: interval.between(a.claimable_at, a.claimable_at + hour),
+  }
+  spend(Shard(a), Claim { cont_ix: ia, claims: items }, oref(3), tx) && spend(
+    Shard(b),
+    Claim { cont_ix: ib, claims: items },
+    oref(4),
+    tx,
+  )
+}
+
+// Second preimage: an inner node offered as a leaf / a forged sibling step.
+test review_inner_node_is_not_a_leaf() fail {
+  let d = shard_a()
+  let level = merkle.next_level(merkle.leaf_level(leaves_a()))
+  expect [(h, s), ..] = level
+  let it = ClaimItem {
+    index: 0,
+    beneficiary: VerificationKey(bytearray.take(h, 28)),
+    amount: s,
+    proof: merkle.proof_of(level, 0),
+  }
+  claim(d, [it], claim_tx(d, [it], d.claimable_at))
+}
+
+// Two engine actions that must not combine: claim one shard, reclaim another.
+test review_claim_cannot_share_with_reclaim() fail {
+  let a = shard_a()
+  let b = ShardDatum { ..a, shard: 1 }
+  let items = [item(leaves_a(), 0)]
+  let ctx = claim_tx(a, items, a.claim_deadline)
+  let tx = Transaction {
+    ..ctx,
+    inputs: [shard_input(a, 3), shard_input(b, 4)],
+    outputs: list.concat(
+      ctx.outputs,
+      [tagged(key_output(owner_key, reward(6_000)), oref(4))],
+    ),
+    mint: assets.from_asset(own, shard_token_name(a.campaign), -1),
+  }
+  spend(Shard(a), Claim { cont_ix: 0, claims: items }, oref(3), tx) && spend(
+    Shard(b),
+    Reclaim { out_ix: 2 },
+    oref(4),
+    tx,
+  )
+}
+
+// Honest edges.
+test review_honest_claim_after_the_deadline() {
+  let d = shard_a()
+  let items = [item(leaves_a(), 0)]
+  claim(d, items, claim_tx(d, items, d.claim_deadline + day))
+}
+
+test review_honest_reclaim_of_a_fully_claimed_shard() {
+  let d = after_claims(
+    shard_a(),
+    [item(leaves_a(), 0), item(leaves_a(), 1), item(leaves_a(), 2)],
+  )
+  d.remaining == 0 && reclaim(
+    d,
+    refund_tx(d, 0, d.claim_deadline, d.claim_deadline + hour, stranger_key),
+  )
+}
+
+test review_honest_claim_with_wallet_in_and_change_first() {
+  let d = shard_a()
+  let items = [item(leaves_a(), 2)]
+  let tx = claim_tx(d, items, d.claimable_at)
+  let wallet = key_output(stranger_key, assets.from_lovelace(5_000_000))
+  spend(
+    Shard(d),
+    Claim { cont_ix: 1, claims: items },
+    oref(3),
+    Transaction {
+      ..tx,
+      inputs: [Input { output_reference: oref(2), output: wallet }, ..tx.inputs],
+      outputs: [wallet, ..tx.outputs],
+    },
+  )
+}
+
+// Measurements: full-size epochs. Built at compile time.
+const rv_full: ShardSpec =
+  ShardSpec {
+    root: #"5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e",
+    total: 100,
+    leaves: 2048,
+  }
+
+const rv_specs: List<ShardSpec> = list.repeat(rv_full, 16)
+
+const rv_post16: Transaction = post_tx(the_campaign(), rv_specs)
+
+test review_measure_post_16_full_shards_spend_only() {
+  spend(
+    Campaign(the_campaign()),
+    PostEpoch { cont_ix: 0, shards: rv_specs },
+    oref(1),
+    rv_post16,
+  )
+}
+
+const rv_shard: ShardDatum =
+  shard_of(the_campaign(), 0, rv_full, post_hi + 2 * hour)
+
+const rv_veto16: Transaction =
+  Transaction {
+    ..placeholder,
+    inputs: list.map(list.range(0, 15), fn(i) { shard_input(rv_shard, i) }),
+    reference_inputs: [settings_ref(False)],
+    outputs: list.map(
+      list.range(0, 15),
+      fn(i) { tagged(key_output(owner_key, reward(100)), oref(i)) },
+    ),
+    mint: assets.from_asset(own, shard_token_name(rv_shard.campaign), -16),
+    validity_range: interval.between(post_hi, post_hi + 2 * hour),
+    extra_signatories: [guardian_key],
+  }
+
+/// The last, dearest input of a 16-shard guardian veto.
+test review_measure_veto_16_last_input() {
+  spend(Shard(rv_shard), Veto { out_ix: 15 }, oref(15), rv_veto16)
+}
+
+/// A top-up here and a creation in another deployment, whose seed is this
+/// campaign's UTxO. The creation's fee is output `fee_ix`; output 3 is its own.
+fn top_up_and_create_elsewhere(fee_ix: Int) -> Bool {
+  let c = the_campaign()
+  let tx = top_up_tx(c, 10_000, 200, owner_key)
+  let id2 = campaign_id(oref(1))
+  let d = CampaignDatum { ..c, id: id2 }
+  let twin = Output {
+    ..campaign_output(d),
+    address: address.from_script(other_engine),
+    value: reward(10_000) |> assets.add(other_engine, nft_name(id2), 1),
+  }
+  let both = Transaction {
+    ..tx,
+    outputs: list.concat(
+      tx.outputs,
+      [
+        twin,
+        fee_tagged(key_output(treasury_key, reward(200)), other_engine, oref(1)),
+      ],
+    ),
+    mint: assets.from_asset(other_engine, nft_name(id2), 1),
+    validity_range: interval.between(0, hour),
+  }
+  top_up(c, 10_000, both) && mint_other(
+    CreateCampaign { seed: oref(1), out_ix: 2, fee_ix },
+    both,
+  )
+}
+
+test review_a_top_up_and_a_creation_pay_a_fee_each() {
+  top_up_and_create_elsewhere(3)
+}
+
+test review_one_fee_cannot_pay_for_a_top_up_and_a_creation() fail {
+  top_up_and_create_elsewhere(1)
+}
+
+/// Close a campaign whose owner is the treasury, and create one in another
+/// deployment with the closed UTxO as its seed. The creation's fee is output
+/// `fee_ix`: 0 is the payout of the close, 2 a fee of its own.
+fn close_and_create_elsewhere(fee_ix: Int) -> Bool {
+  let c = CampaignDatum {
+    ..the_campaign(),
+    owner: address.from_verification_key(treasury_key),
+  }
+  let tx = close_tx(c, treasury_key)
+  let d = CampaignDatum { ..c, id: campaign_id(oref(1)) }
+  let twin = Output {
+    ..campaign_output(d),
+    address: address.from_script(other_engine),
+    value: reward(10_000) |> assets.add(other_engine, nft_name(d.id), 1),
+  }
+  let both = Transaction {
+    ..tx,
+    reference_inputs: [settings_ref(False)],
+    outputs: list.concat(
+      tx.outputs,
+      [
+        twin,
+        fee_tagged(key_output(treasury_key, reward(200)), other_engine, oref(1)),
+      ],
+    ),
+    mint: tx.mint |> assets.add(other_engine, nft_name(d.id), 1),
+    validity_range: interval.between(0, hour),
+  }
+  close(c, both) && mint_other(
+    CreateCampaign { seed: oref(1), out_ix: 1, fee_ix },
+    both,
+  )
+}
+
+test a_close_and_a_creation_each_have_their_own_output() {
+  close_and_create_elsewhere(2)
+}
+
+test a_payout_cannot_stand_in_for_another_deployments_fee() fail {
+  close_and_create_elsewhere(0)
+}
+
+test fee_fails_tagged_with_the_bare_reference() fail {
+  let tx = create_tx(the_campaign(), 10_000, 200, False)
+  expect [campaign, fee] = tx.outputs
+  create(Transaction { ..tx, outputs: [campaign, tagged(fee, oref(7))] })
+}
+
+test top_up_fails_with_another_engines_fee_tag() fail {
+  let c = the_campaign()
+  let tx = top_up_tx(c, 5_000, 100, owner_key)
+  expect [cont, fee] = tx.outputs
+  top_up(
+    c,
+    5_000,
+    Transaction {
+      ..tx,
+      outputs: [cont, fee_tagged(fee, other_engine, oref(1))],
+    },
+  )
+}
+
+test fee_tag_encoding() {
+  // Off-chain code must produce data equal to this.
+  let tag: Data = FeeTag { engine: own, payer: oref(7) }
+  cbor.serialise(tag) == #"d8799f581ce0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0d8799f5820000000000000000000000000000000000000000000000000000000000000000007ffff"
+}
+
+/// Sixteen leaves of one unit, then one of 9,000.
+fn rv_dust_leaves() -> List<merkle.Leaf> {
+  list.map(
+    list.range(0, 16),
+    fn(i) {
+      merkle.Leaf {
+        index: i,
+        beneficiary: VerificationKey(
+          blake2b_224(bytearray.from_int_big_endian(i, 4)),
+        ),
+        amount: if i == 16 {
+          9_000
+        } else {
+          1
+        },
+      }
+    },
+  )
+}
+
+/// Bounties of 25 ada for every 16 leaves. Its `min_leaf` is 1: all count.
+fn rv_dust_campaign() -> CampaignDatum {
+  CampaignDatum {
+    ..the_campaign(),
+    bounty: 25_000_000,
+    bounty_batch: 16,
+    bounty_budget: 100_000_000,
+  }
+}
+
+/// Claim the leaves at `positions` of the dust shard, where only leaves of
+/// `min_leaf` or more count. Returns the lovelace the claimer gets.
+fn claim_dust(min_leaf: Int, positions: List<Int>) -> Int {
+  let c = CampaignDatum { ..rv_dust_campaign(), min_leaf }
+  let d = shard_of(c, 0, spec_of(rv_dust_leaves()), post_hi + 2 * hour)
+  let items = list.map(positions, fn(i) { item(rv_dust_leaves(), i) })
+  let tx = claim_tx(d, items, d.claimable_at)
+  expect [input] = tx.inputs
+  expect [cont, ..] = tx.outputs
+  expect claim(d, items, tx)
+  expect !claim(d, items, skim(tx, 1))
+  assets.lovelace_of(input.output.value) - assets.lovelace_of(cont.value)
+}
+
+test review_sixteen_dust_leaves_are_paid_and_earn_nothing() {
+  claim_dust(2, list.range(0, 15)) == 0
+}
+
+test a_leaf_of_exactly_the_minimum_counts() {
+  claim_dust(1, list.range(0, 15)) == 25_000_000
+}
+
+test dust_cannot_fill_up_a_batch() {
+  // Fifteen dust leaves and a real one: 16 leaves, of which one counts.
+  claim_dust(2, list.range(1, 16)) == 0
+}
+
+test a_finishing_claim_with_one_leaf_that_counts_takes_the_bounty() {
+  claim_dust(9_000, list.range(0, 16)) == 25_000_000
+}
+
+test a_finishing_claim_of_small_leaves_only_earns_nothing() {
+  claim_dust(9_001, list.range(0, 16)) == 0
+}
+
+test a_shard_finished_by_dust_alone_is_paid_and_earns_nothing() {
+  let c = CampaignDatum { ..rv_dust_campaign(), min_leaf: 2 }
+  let fresh = shard_of(c, 0, spec_of(rv_dust_leaves()), post_hi + 2 * hour)
+  let d = after_claims(fresh, [item(rv_dust_leaves(), 16)])
+  let items = list.map(list.range(0, 15), fn(i) { item(rv_dust_leaves(), i) })
+  let tx = claim_tx(d, items, d.claimable_at)
+  let end = after_claims(d, items)
+  and {
+    claim(d, items, tx),
+    !claim(d, items, skim(tx, 1)),
+    end.remaining == 0,
+    end.bounty_left == fresh.bounty_left,
+  }
+}
+
+test dust_in_ada_earns_nothing() {
+  // Leaf 2 of shard A is 1,000 lovelace; with leaf 0 it fills a batch of two.
+  let small = bounty_shard(CampaignDatum { ..ada_bounties(), min_leaf: 1_001 })
+  let counted = bounty_shard(
+    CampaignDatum { ..ada_bounties(), min_leaf: 1_000 },
+  )
+  and {
+    claim_taking(small, [0, 2], 0),
+    claim_stating(small, [0, 2], 16_000_000),
+    claim_stating(counted, [0, 2], 8_000_000),
+  }
+}
+
+test dust_in_ada_cannot_take_a_lovelace() fail {
+  claim_taking(
+    bounty_shard(CampaignDatum { ..ada_bounties(), min_leaf: 1_001 }),
+    [0, 2],
+    1,
+  )
+}
+
+test create_fails_with_a_smallest_leaf_of_zero() fail {
+  create_bounties(CampaignDatum { ..token_bounties(), min_leaf: 0 })
+}
+
+test top_up_cannot_change_the_smallest_leaf() fail {
+  top_up_stating(
+    CampaignDatum {
+      ..token_bounties(),
+      bounty_budget: 105_000_000,
+      min_leaf: 2,
+    },
+  )
+}
+
+test post_fails_with_another_smallest_leaf_in_the_shard() fail {
+  post_stating(84_000_000, fn(d) { ShardDatum { ..d, min_leaf: 2 } })
+}
+
+test post_copies_the_smallest_leaf() {
+  post_bounties(CampaignDatum { ..token_bounties(), min_leaf: 77 })
+}
+
+test review_dust_leaves_can_still_stop_an_epoch_from_posting() fail {
+  // Budget for one bounty: the 16 honest leaves fit, 16 dust leaves more do not.
+  let c = CampaignDatum { ..rv_dust_campaign(), bounty_budget: 25_000_000 }
+  let spec = spec_of(rv_dust_leaves())
+  post(c, [spec], post_tx(c, [spec]))
+}
+
+/// One leaf of one unit, for the operator.
+fn rv_one_leaf() -> List<merkle.Leaf> {
+  [
+    merkle.Leaf {
+      index: 0,
+      beneficiary: VerificationKey(operator_key),
+      amount: 1,
+    },
+  ]
+}
+
+fn rv_post(c: CampaignDatum, specs: List<ShardSpec>) -> Bool {
+  post(c, specs, post_tx(c, specs))
+}
+
+test review_one_leaf_shards_cannot_be_posted() fail {
+  let one = spec_of(rv_one_leaf())
+  rv_post(rv_dust_campaign(), [one, one])
+}
+
+/// A shard that says it has `leaves` leaves; the batch size is 16.
+fn rv_declared(leaves: Int) -> ShardSpec {
+  ShardSpec { ..spec_of(rv_one_leaf()), leaves }
+}
+
+test only_the_last_shard_may_be_short_of_a_batch() {
+  and {
+    rv_post(rv_dust_campaign(), [rv_declared(16), rv_declared(1)]),
+    rv_post(rv_dust_campaign(), [rv_declared(1)]),
+  }
+}
+
+test a_first_shard_short_of_a_batch_is_refused() fail {
+  rv_post(rv_dust_campaign(), [rv_declared(15), rv_declared(16)])
+}
+
+test a_middle_shard_short_of_a_batch_is_refused() fail {
+  rv_post(
+    rv_dust_campaign(),
+    [rv_declared(16), rv_declared(15), rv_declared(16)],
+  )
+}
+
+test short_shards_are_fine_without_bounties() {
+  rv_post(
+    CampaignDatum { ..rv_dust_campaign(), bounty: 0 },
+    [rv_declared(1), rv_declared(1)],
+  )
+}
+
+test not_prevented_overstated_leaves_get_round_the_full_batch_rule() {
+  // Each shard declares 16 leaves over a tree of one, and that one leaf still
+  // finishes it. The watcher must compare `leaves` with the published tree.
+  let c = rv_dust_campaign()
+  let spec = rv_declared(16)
+  let a = shard_of(c, 0, spec, post_hi + 2 * hour)
+  let b = shard_of(c, 1, spec, post_hi + 2 * hour)
+  let items = [item(rv_one_leaf(), 0)]
+  let ta = claim_tx(a, items, a.claimable_at)
+  let tb = claim_tx(b, items, b.claimable_at)
+  let tx = Transaction {
+    ..ta,
+    inputs: [shard_input(a, 3), shard_input(b, 4)],
+    outputs: list.concat(ta.outputs, tb.outputs),
+  }
+  and {
+    rv_post(c, [spec, spec]),
+    spend(Shard(a), Claim { cont_ix: 0, claims: items }, oref(3), tx),
+    spend(Shard(b), Claim { cont_ix: 2, claims: items }, oref(4), tx),
+    after_claims(a, items).bounty_left == 0,
+    after_claims(b, items).bounty_left == 0,
+  }
+}
+
+// Not prevented, by choice: 1,000 ada per claim labelled bounty, 1 unit labelled reward: fee is 1 unit.
+fn rv_label() -> CampaignDatum {
+  CampaignDatum {
+    ..ada_bounties(),
+    budget: 1,
+    bounty: 1_000_000_000,
+    bounty_batch: 1,
+    bounty_budget: 1_000_000_000,
+  }
+}
+
+test not_prevented_review_ada_labelled_bounty_pays_no_fee() {
+  let c = rv_label()
+  let one = [
+    merkle.Leaf { index: 0, beneficiary: VerificationKey(alice_key), amount: 1 },
+  ]
+  let d = shard_of(c, 0, spec_of(one), post_hi + 2 * hour)
+  let items = [item(one, 0)]
+  let tx = claim_tx(d, items, d.claimable_at)
+  expect [input] = tx.inputs
+  expect [cont, ..] = tx.outputs
+  and {
+    create(create_tx(c, 1, 1, False)),
+    post(c, [spec_of(one)], post_tx(c, [spec_of(one)])),
+    claim(d, items, tx),
+    assets.lovelace_of(input.output.value) - assets.lovelace_of(cont.value) == 1_000_000_001,
+  }
+}
+
+// Not prevented: the operator overstates `leaves`; the surplus bounties sit until the deadline.
+test not_prevented_review_overstated_leaves_lock_bounties() {
+  let c = CampaignDatum { ..rv_dust_campaign(), bounty: 700_000 }
+  let spec = ShardSpec { ..spec_of(leaves_a()), leaves: 2048 }
+  let d = shard_of(c, 0, spec, post_hi + 2 * hour)
+  let items = items_a([0, 1, 2])
+  let end = after_claims(d, items)
+  and {
+    post(c, [spec], post_tx(c, [spec])),
+    claim(d, items, claim_tx(d, items, d.claimable_at)),
+    end.remaining == 0,
+    end.bounty_left == 127 * 700_000,
+  }
+}
+
+// Honest: 17 leaves, batch of 16, then the last leaf alone: two bounties.
+test review_honest_last_single_leaf_gets_a_bounty() {
+  let d0 = shard_of(
+    rv_dust_campaign(),
+    0,
+    spec_of(rv_dust_leaves()),
+    post_hi + 2 * hour,
+  )
+  let d = after_claims(
+    d0,
+    list.map(list.range(0, 15), fn(i) { item(rv_dust_leaves(), i) }),
+  )
+  let items = [item(rv_dust_leaves(), 16)]
+  and {
+    d.bounty_left == 25_000_000,
+    claim(d, items, claim_tx(d, items, d.claimable_at)),
+    after_claims(d, items).bounty_left == 0,
+  }
+}
+
+// Honest: a spoiler pays one leaf of 17; 16 remain and still earn one bounty.
+test review_spoiler_cannot_remove_the_last_bounty() {
+  let d0 = shard_of(
+    rv_dust_campaign(),
+    0,
+    spec_of(rv_dust_leaves()),
+    post_hi + 2 * hour,
+  )
+  let spoil = [item(rv_dust_leaves(), 0)]
+  let d = after_claims(d0, spoil)
+  let items = list.map(list.range(1, 16), fn(i) { item(rv_dust_leaves(), i) })
+  and {
+    claim(d0, spoil, claim_tx(d0, spoil, d0.claimable_at)),
+    d.bounty_left == d0.bounty_left,
+    claim(d, items, claim_tx(d, items, d.claimable_at)),
+    // One bounty is never earned: it goes back to the funder at the reclaim.
+    after_claims(d, items).bounty_left == 25_000_000,
+  }
+}
+
+// Controls for two of the `fail` tests above: the same transactions, put right.
+test review_control_dust_epoch_posts_with_two_bounties() {
+  let c = CampaignDatum { ..rv_dust_campaign(), bounty_budget: 50_000_000 }
+  let spec = spec_of(rv_dust_leaves())
+  post(c, [spec], post_tx(c, [spec]))
+}
+
+test review_control_two_shards_with_a_lock_each() {
+  let a = shard_a()
+  let b = ShardDatum { ..a, shard: 1 }
+  let items = [item(leaves_a(), 0)]
+  let ta = claim_tx(a, items, a.claimable_at)
+  let tb = claim_tx(b, items, a.claimable_at)
+  let tx = Transaction {
+    ..ta,
+    inputs: [shard_input(a, 3), shard_input(b, 4)],
+    outputs: list.concat(ta.outputs, tb.outputs),
+  }
+  spend(Shard(a), Claim { cont_ix: 0, claims: items }, oref(3), tx) && spend(
+    Shard(b),
+    Claim { cont_ix: 2, claims: items },
+    oref(4),
+    tx,
   )
 }

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 
 import { config as loadDotenv } from "dotenv";
@@ -6,6 +7,8 @@ import { claimParts, vestingDatumToData } from "@contracts-library/meshjs";
 import { describe, expect, it } from "vitest";
 
 import { withDeadlines } from "./deadline.js";
+import { buildDemoToken } from "./demo-token.js";
+import { type ClaimEarnings, claimEarnings, formatAda, TARGET_NET } from "./engine/bounty.js";
 import { readShard } from "./engine/builders.js";
 import {
   addressFromBech32,
@@ -19,12 +22,12 @@ import {
   toCbor,
 } from "./engine/data.js";
 import { CampaignEngine } from "./engine/engine.js";
-import { buildEpoch, claimItem } from "./engine/rewards.js";
+import { buildEpoch, claimItem, type Epoch } from "./engine/rewards.js";
 import { hasBundledBlueprint } from "./engine/script.js";
 import { termsHash, termsToJson } from "./engine/terms.js";
 import { readVestingPosition } from "./engine/vesting.js";
-import { keeperRound } from "./keeper.js";
-import { resolveNetwork, waitForTx, waitUntil } from "./node.js";
+import { keeperRound, type KeeperOptions, roundEarnings } from "./keeper.js";
+import { resolveNetwork, waitForClaim, waitForTx, waitUntil } from "./node.js";
 import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
 
 // End-to-end integration test against a real local devnet (Yaci DevKit):
@@ -44,6 +47,12 @@ import { chainTime, launchSettings, ProtocolSettings } from "./settings.js";
 // in `.test.ts`, so it is excluded from the library build (tsconfig) and never
 // reaches the importable package. It takes about four minutes: it waits for
 // the challenge window and then for the claim deadline.
+//
+// A second test covers bounties, in about as long: a keeper with a wallet of
+// its own earns them on an ada campaign, two keepers race for one shard of a
+// token campaign, and the largest claim that fits is found and submitted from
+// a full shard (2,048 leaves) of each. It prints what each claim cost and
+// earned; spec/operator-bounty.md quotes those figures.
 
 for (const path of ["../.env", ".env.local", ".env"]) {
   if (existsSync(path)) loadDotenv({ path, override: false });
@@ -96,79 +105,92 @@ async function poll<T>(fn: () => Promise<T>, ok: (v: T) => boolean, timeoutMs = 
 /** A made-up key credential: beneficiaries only receive, they never sign here. */
 const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.repeat(28) });
 
+/**
+ * A fresh throwaway wallet funded from the faucet: 10 ADA to use as collateral,
+ * and then each of `amounts`. (Yaci's topup amount is in ADA.)
+ */
+async function fundedWallet(provider: YaciProvider, amounts: string[]) {
+  const brewed = MeshWallet.brew();
+  const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
+  const wallet = new MeshWallet({
+    networkId: 0,
+    fetcher: provider,
+    submitter: provider,
+    key: { type: "mnemonic", words },
+  });
+  await wallet.init();
+  const address = await wallet.getChangeAddress();
+  // One top-up at a time: the faucet can refuse one sent while the last is
+  // still settling ("Topup failed"), so each is retried a few times, and the
+  // next waits until the address shows the UTxO this one made. A top-up the
+  // faucet did not answer may have landed all the same, so the address is
+  // read before another is sent.
+  const utxoCount = async () => (await provider.fetchAddressUTxOs(address)).length;
+  const topUp = async (ada: string) => {
+    const before = await poll(utxoCount, () => true);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await provider.addressTopup(address, ada);
+        break;
+      } catch (err) {
+        if ((await utxoCount().catch(() => before)) > before) break;
+        if (attempt >= 5) throw err;
+        await wait(2000);
+      }
+    }
+    await poll(utxoCount, (count) => count > before);
+  };
+  for (const ada of ["10", ...amounts]) await topUp(ada); // the first is the collateral
+  return { wallet, address, words };
+}
+
+/**
+ * The protocol, launched by a fresh wallet that is the funder, the operator,
+ * the guardian and the relayer: Settings, and the engine as a reference script.
+ */
+async function setUp(amounts = ["10000", "10000"]) {
+  // Mesh sets no timeout on its requests, and a devnet under load now and
+  // then leaves one unanswered. With a deadline on each, a read is asked
+  // again and anything else fails at once, by name, instead of hanging.
+  const provider = withDeadlines(new YaciProvider(indexerUrl, adminUrl));
+
+  const { wallet, address, words } = await fundedWallet(provider, amounts);
+  const network = await resolveNetwork(
+    { network: "preview", networkId: 0, provider: { kind: "yaci", url: indexerUrl, adminUrl }, mnemonic: words },
+    provider,
+  );
+
+  // Settings: a 1% deposit fee to this wallet, this wallet's key as guardian,
+  // and a one-second minimum window so the test can use a short one.
+  const params = {
+    paused: false,
+    feeBps: 100,
+    feeAddress: addressFromBech32(address),
+    guardian: paymentCredentialOf(address),
+    minWindow: 1_000,
+  };
+  const launch = await launchSettings({ provider, wallet, network, params, applyDelay: 0 });
+  await waitForTx(provider, await signAndSubmit(launch.built), address);
+  const settings = new ProtocolSettings({ provider, wallet, network, deployment: launch.deployment });
+  expect(await settings.read()).toEqual({ params, pending: null });
+
+  // Publish the engine script once; every later transaction reads it.
+  const plain = new CampaignEngine({ provider, network, wallet, settings: settings.ref });
+  const deployed = await plain.deployReferenceScript();
+  await waitForTx(provider, await signAndSubmit(deployed.built), address);
+  const engine = new CampaignEngine({
+    provider,
+    network,
+    wallet,
+    settings: settings.ref,
+    referenceScript: deployed.outRef,
+  });
+  return { provider, network, wallet, address, settings, engine, referenceScript: deployed.outRef };
+}
+
 (canRun ? describe : describe.skip)("Campaign engine on a Yaci devnet", () => {
   it("creates, posts, vetoes, claims once per leaf, withdraws, keeps a second epoch paid, and reclaims", async () => {
-    // Mesh sets no timeout on its requests, and a devnet under load now and
-    // then leaves one unanswered. With a deadline on each, a read is asked
-    // again and anything else fails at once, by name, instead of hanging.
-    const provider = withDeadlines(new YaciProvider(indexerUrl, adminUrl));
-
-    // A fresh throwaway wallet funded from the faucet: it is the funder, the
-    // operator, the guardian and the relayer. (Yaci's topup amount is in ADA.)
-    const brewed = MeshWallet.brew();
-    const words = Array.isArray(brewed) ? brewed : String(brewed).split(" ");
-    const wallet = new MeshWallet({
-      networkId: 0,
-      fetcher: provider,
-      submitter: provider,
-      key: { type: "mnemonic", words },
-    });
-    await wallet.init();
-    const address = await wallet.getChangeAddress();
-    // One top-up at a time: the faucet can refuse one sent while the last is
-    // still settling ("Topup failed"), so each is retried a few times, and the
-    // next waits until the address shows the UTxO this one made. A top-up the
-    // faucet did not answer may have landed all the same, so the address is
-    // read before another is sent.
-    const utxoCount = async () => (await provider.fetchAddressUTxOs(address)).length;
-    const topUp = async (ada: string) => {
-      const before = await poll(utxoCount, () => true);
-      for (let attempt = 1; ; attempt++) {
-        try {
-          await provider.addressTopup(address, ada);
-          break;
-        } catch (err) {
-          if ((await utxoCount().catch(() => before)) > before) break;
-          if (attempt >= 5) throw err;
-          await wait(2000);
-        }
-      }
-      await poll(utxoCount, (count) => count > before);
-    };
-    await topUp("10"); // collateral
-    await topUp("10000");
-    await topUp("10000");
-
-    const network = await resolveNetwork(
-      { network: "preview", networkId: 0, provider: { kind: "yaci", url: indexerUrl, adminUrl }, mnemonic: words },
-      provider,
-    );
-
-    // Settings: a 1% deposit fee to this wallet, this wallet's key as guardian,
-    // and a one-second minimum window so the test can use a short one.
-    const params = {
-      paused: false,
-      feeBps: 100,
-      feeAddress: addressFromBech32(address),
-      guardian: paymentCredentialOf(address),
-      minWindow: 1_000,
-    };
-    const launch = await launchSettings({ provider, wallet, network, params, applyDelay: 0 });
-    await waitForTx(provider, await signAndSubmit(launch.built), address);
-    const settings = new ProtocolSettings({ provider, wallet, network, deployment: launch.deployment });
-    expect(await settings.read()).toEqual({ params, pending: null });
-
-    // Publish the engine script once; every later transaction reads it.
-    const plain = new CampaignEngine({ provider, network, wallet, settings: settings.ref });
-    const deployed = await plain.deployReferenceScript();
-    await waitForTx(provider, await signAndSubmit(deployed.built), address);
-    const engine = new CampaignEngine({
-      provider,
-      network,
-      wallet,
-      settings: settings.ref,
-      referenceScript: deployed.outRef,
-    });
+    const { provider, network, wallet, address, engine } = await setUp();
 
     // Create: 100 ADA of budget, a 20 s window, rewards that vest over ten
     // minutes, and a deadline three minutes out.
@@ -409,4 +431,237 @@ const beneficiary = (byte: string): Credential => ({ kind: "key", hash: byte.rep
       outputIndex: last.utxo.outputIndex,
     });
   }, 600_000);
+
+  it("pays bounties to keepers with wallets of their own, through a race, up to the largest claim that fits", async () => {
+    const { provider, network, wallet, address, settings, engine, referenceScript } = await setUp([
+      "10000",
+      "10000",
+      "10000",
+    ]);
+    const confirm = async (built: BuiltTx, at = address) => {
+      const txHash = await signAndSubmit(built);
+      await waitForTx(provider, txHash, at);
+      return txHash;
+    };
+
+    /** An operator: its own wallet and provider, as it would run elsewhere, and its balance on chain. */
+    const operator = async () => {
+      const own = withDeadlines(new YaciProvider(indexerUrl, adminUrl));
+      const funded = await fundedWallet(own, ["1000"]);
+      const theirs = new CampaignEngine({
+        provider: own,
+        network,
+        wallet: funded.wallet,
+        settings: settings.ref,
+        referenceScript,
+      });
+      const submit: KeeperOptions["submit"] = async (built, claims) => {
+        await signAndSubmit(built);
+        await waitForClaim(own, built.txHash, {
+          engine: engine.engine.address,
+          payer: funded.address,
+          spent: claims.map((c) => ({ txHash: c.shard.utxo.txHash, outputIndex: c.shard.utxo.outputIndex })),
+          everyMs: 500,
+        });
+        return built.txHash;
+      };
+      const balance = async () =>
+        (await poll(() => own.fetchAddressUTxOs(funded.address), () => true)).reduce(
+          (acc, u) => acc + BigInt(u.output.amount.find((a) => a.unit === "lovelace")!.quantity),
+          0n,
+        );
+      return { engine: theirs, address: funded.address, submit, balance, pause: async () => void (await wait(500)) };
+    };
+    const alice = await operator();
+    const bob = await operator();
+
+    // The token: minted to the funder, under a policy only it can sign for.
+    const token = await buildDemoToken({
+      builder: new TxBuilder({ network, provider }),
+      payer: wallet,
+      keyHash: paymentCredentialOf(address).hash,
+      name: "REWARD",
+      recipients: [{ address, quantity: 10n ** 15n }],
+    });
+    await confirm(token.built);
+
+    const BATCH = 16;
+    const FULL = 2_048;
+    const MIN_ADA_REWARD = 2_000_000n;
+    const holder = (name: string): Credential => ({
+      kind: "key",
+      hash: createHash("sha256").update(name).digest("hex").slice(0, 56),
+    });
+    const now = await chainTime(provider);
+    const campaign = async (reward: { policyId: string; assetName: string }, budget: bigint, minReward: bigint) => {
+      const schedule = { window: 5_000, vestDuration: 600_000, recoveryGrace: 60_000, claimDeadline: now + 3_600_000 };
+      const quote = (await engine.quoteClaim(
+        {
+          id: "00".repeat(28),
+          owner: addressFromBech32(address),
+          rewardPolicy: reward.policyId,
+          rewardName: reward.assetName,
+          ...schedule,
+        },
+        BATCH,
+        minReward,
+      ))!;
+      const args = (amount: bigint) => ({
+        owner: address,
+        operator: paymentCredentialOf(address),
+        reward,
+        terms: "7e".repeat(32),
+        budget,
+        ...schedule,
+        minReward,
+        bounty: { amount, batch: BATCH, budget: 0n },
+        ttlMs: 30_000,
+      });
+      await expect(engine.createCampaign(args(quote.required - 100_000n))).rejects.toThrow(/less than 5 ada per batch/);
+      const created = await engine.createCampaign(args(quote.required));
+      await confirm(created.built);
+      return { id: created.campaignId, quote, bounty: quote.required };
+    };
+    const ada = await campaign({ policyId: "", assetName: "" }, 8_000_000_000n, MIN_ADA_REWARD);
+    const tokens = await campaign(
+      { policyId: token.policyId, assetName: token.assetName },
+      5n * 10n ** 14n,
+      1n,
+    );
+
+    /** Top up a campaign's bounties for one shard of `leaves`, and post it. */
+    const post = async (c: typeof ada, number: number, leaves: number, amount: (i: number) => bigint) => {
+      const epoch = buildEpoch({
+        campaign: c.id,
+        epoch: number,
+        allocations: Array.from({ length: leaves }, (_, i) => ({
+          beneficiary: holder(`${c.id}-${number}-${i}`),
+          amount: amount(i),
+        })),
+      });
+      expect(epoch.shards).toHaveLength(1);
+      const bountyAmount = c.bounty * BigInt(Math.ceil(leaves / BATCH));
+      await confirm(await engine.topUp(c.id, 0n, { bountyAmount }), engine.engine.address);
+      expect((await engine.requireCampaign(c.id)).datum.bountyBudget).toBe(bountyAmount);
+      const posted = await engine.postEpoch(c.id, epoch, { ttlMs: 30_000 });
+      await confirm(posted.built, engine.engine.address);
+      expect((await engine.requireCampaign(c.id)).datum.bountyBudget).toBe(0n);
+      return { epoch, claimableAt: posted.claimableAt };
+    };
+    // Rewards as they vary in an epoch: 2 to 4 ada, and amounts of a token with 6 decimals in the thousands.
+    const someAda = (i: number) => MIN_ADA_REWARD + BigInt((i * 7_919) % 2_000_003);
+    const someTokens = (i: number) => 5_000_000_000n + BigInt((i * 1_299_709) % 2_000_000_011);
+    const adaEpoch = await post(ada, 0, 35, someAda);
+    const adaFull = await post(ada, 1, FULL, someAda);
+    const raceEpoch = await post(tokens, 0, 64, someTokens);
+    const tokenFull = await post(tokens, 1, FULL, someTokens);
+    await waitUntil(
+      provider,
+      Math.max(...[adaEpoch, adaFull, raceEpoch, tokenFull].map((e) => e.claimableAt)),
+    );
+
+    const line = (what: string, leaves: number, e: ClaimEarnings, more = "") =>
+      console.log(
+        `${what}: ${leaves} leaves, bounty ${formatAda(e.bounty)}, fee ${formatAda(e.fee)}, ` +
+          `vesting outputs ${formatAda(e.vestingAda)}, net ${formatAda(e.net)} ada${more}`,
+      );
+    const file = (path: string, epoch: Epoch) => [{ path, epoch }];
+
+    // 1. A keeper that is not the funder pays 35 leaves in claims of 16, 16 and
+    // 3, earns a bounty for each, and its balance grows by exactly the net.
+    const before = await alice.balance();
+    const round = await keeperRound(file("ada.json", adaEpoch.epoch), { ...alice, minNet: TARGET_NET });
+    expect(round.files).toEqual([{ path: "ada.json", open: [], waiting: [], mismatched: [], absent: [], errors: [] }]);
+    expect(round.claims.map((c) => c.leaves)).toEqual([16, 16, 3]);
+    for (const c of round.claims) {
+      expect(c.earnings!.bounty).toBe(ada.bounty);
+      expect(c.earnings!.net).toBeGreaterThanOrEqual(TARGET_NET);
+      line("ada, 35-leaf shard", c.leaves, c.earnings!, `, tx ${c.txHash}`);
+    }
+    expect((await alice.balance()) - before).toBe(roundEarnings(round)!.net);
+    expect((await engine.shards(ada.id, 0))[0]!.datum).toMatchObject({ remaining: 0n, bountyLeft: 0n });
+
+    // 2. Two keepers race for one shard. Both have built their first claim on
+    // the same output before either submits, so one of them must lose; it
+    // rereads the shard and goes on. Every leaf is paid once, by one of them.
+    const balances = await Promise.all([alice.balance(), bob.balance()]);
+    let built = 0;
+    const racing = (who: typeof alice) => {
+      let first = true;
+      return keeperRound(file("race.json", raceEpoch.epoch), {
+        ...who,
+        minNet: TARGET_NET,
+        submit: async (tx, claims) => {
+          if (first) {
+            first = false;
+            built += 1;
+            await poll(async () => built, (n) => n === 2, 60_000, 10);
+          }
+          return who.submit(tx, claims);
+        },
+      });
+    };
+    const rounds = await Promise.all([racing(alice), racing(bob)]);
+    const races = rounds.map((r) => r.lost?.length ?? 0);
+    expect(rounds.flatMap((r) => r.files.flatMap((f) => f.errors))).toEqual([]);
+    expect(races[0]! + races[1]!).toBeGreaterThanOrEqual(1);
+    expect(rounds.flatMap((r) => r.claims.map((c) => c.leaves))).toEqual([16, 16, 16, 16]);
+    expect((await engine.shards(tokens.id, 0))[0]!.datum).toMatchObject({ remaining: 0n, bountyLeft: 0n });
+    const after = await Promise.all([alice.balance(), bob.balance()]);
+    rounds.forEach((r, i) => {
+      for (const c of r.claims) {
+        expect(c.earnings!.net).toBeGreaterThanOrEqual(TARGET_NET);
+        line(`token, 64-leaf shard, keeper ${i + 1}`, c.leaves, c.earnings!, `, tx ${c.txHash}`);
+      }
+      expect(after[i]! - balances[i]!).toBe(roundEarnings(r)?.net ?? 0n);
+      console.log(`keeper ${i + 1}: ${r.claims.length} claims, ${races[i]} races lost`);
+    });
+
+    // 3. From a full shard, where every proof has 11 steps: a batch of 16, and
+    // then the most leaves one transaction holds, both submitted.
+    for (const [name, c, full] of [
+      ["ada", ada, adaFull],
+      ["token", tokens, tokenFull],
+    ] as const) {
+      const open = async () => (await alice.engine.claimable(full.epoch))[0]!;
+      const pay = async (count: number) => {
+        const { shard, items } = await open();
+        // The last leaves: their indices are the longest to write.
+        const claims = [{ shard, items: items.slice(-count) }];
+        expect(claims[0]!.items.every((i) => i.proof.length === 11)).toBe(true);
+        const tx = await alice.engine.claim(claims);
+        const start = await alice.balance();
+        await alice.submit(tx, claims);
+        const earnings = claimEarnings(tx, claims);
+        expect((await alice.balance()) - start).toBe(earnings.net);
+        line(
+          `${name}, ${FULL}-leaf shard`,
+          count,
+          earnings,
+          `, ${tx.tx.length / 2} bytes, ${tx.exUnits.mem} mem, ${tx.exUnits.steps} steps, tx ${tx.txHash}`,
+        );
+        return earnings;
+      };
+      const sixteen = await pay(BATCH);
+      expect(sixteen.net).toBeGreaterThanOrEqual(TARGET_NET);
+      // The quote is an upper bound on what the batch really cost.
+      expect(sixteen.fee).toBeLessThanOrEqual(c.quote.fee);
+      expect(sixteen.vestingAda).toBeLessThanOrEqual(c.quote.vestingAda);
+
+      const { shard, items } = await open();
+      let most = BATCH;
+      let refusal: unknown;
+      while (refusal === undefined) {
+        try {
+          await alice.engine.claim([{ shard, items: items.slice(-(most + 1)) }]);
+          most += 1;
+        } catch (err) {
+          refusal = (err as { code?: unknown }).code ?? err;
+        }
+      }
+      expect(["TX_TOO_LARGE", "EXUNITS_EXCEEDED"]).toContain(refusal);
+      await pay(most);
+      console.log(`${name}: the largest batch is ${most} leaves; ${most + 1} gives ${String(refusal)}`);
+    }
+  }, 900_000);
 });

@@ -8,6 +8,7 @@ import {
   parseDuration,
   parseFixed,
   parseIndex,
+  parseMinNet,
   parseRecipient,
   parseReward,
   parseWhen,
@@ -79,6 +80,22 @@ describe("CLI arguments", () => {
     expect(() => termsFromOptions({ asset, epoch: "a day" })).toThrow(/duration/);
     // A binary asset name reads as hex.
     expect(termsFromOptions({ asset: `${"ab".repeat(28)}.00ff` }).name).toBe(`Holders of ${"ab".repeat(28)}.00ff`);
+  });
+
+  it("makes terms with a minimum reward version 2", () => {
+    const asset = `${"ab".repeat(28)}.44454d4f2d4c50`;
+    expect(termsFromOptions({ asset, minReward: "1500000" })).toMatchObject({ version: 2, minReward: 1_500_000n });
+    expect(termsFromOptions({ asset })).not.toHaveProperty("minReward");
+    expect(() => termsFromOptions({ asset, minReward: "0" })).toThrow(/at least 1/);
+    expect(() => termsFromOptions({ asset, minReward: "1.5" })).toThrow(/--min-reward/);
+  });
+
+  it("reads the least a claim must net", () => {
+    expect(parseMinNet("any")).toBe("any");
+    expect(parseMinNet("5000000")).toBe(5_000_000n);
+    expect(parseMinNet("-200000")).toBe(-200_000n);
+    expect(() => parseMinNet("5 ada")).toThrow(/lovelace/);
+    expect(() => parseMinNet("1.5")).toThrow(/lovelace/);
   });
 
   it("reads asset names as text only when they are text", () => {

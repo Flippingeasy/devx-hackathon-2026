@@ -55,6 +55,18 @@ pub type CampaignDatum {
   claim_deadline: Int,
   /// The next epoch number to post.
   next_epoch: Int,
+  /// Lovelace one qualifying claim may take; 0 turns bounties off. Fixed at
+  /// creation.
+  bounty: Int,
+  /// Leaves of one shard a claim must pay to qualify, unless it finishes the
+  /// shard. At least 1; fixed at creation.
+  bounty_batch: Int,
+  /// Lovelace held for bounties and not yet given to a shard. It is never
+  /// charged the fee and never becomes `budget`.
+  bounty_budget: Int,
+  /// The smallest leaf that counts towards a bounty, in units of the reward
+  /// asset. At least 1; fixed at creation. Smaller leaves are still paid.
+  min_leaf: Int,
 }
 
 /// One shard of one epoch: a Merkle sum root, the funds it commits, and a
@@ -82,11 +94,29 @@ pub type ShardDatum {
   vest_start: Int,
   vest_end: Int,
   recovery_time: Int,
+  /// Copied from the campaign.
+  bounty: Int,
+  /// Copied from the campaign.
+  bounty_batch: Int,
+  /// Lovelace this shard still holds for bounties.
+  bounty_left: Int,
+  /// Copied from the campaign.
+  min_leaf: Int,
 }
 
 pub type EngineDatum {
   Campaign(CampaignDatum)
   Shard(ShardDatum)
+}
+
+/// The inline datum of a fee output: the engine that demands the fee and the
+/// input the deposit answers for (the seed at creation, the campaign UTxO at a
+/// top-up). The policy is needed because two deployments can name the same
+/// input in one transaction. As data it is
+/// `Constr(0, [B(engine), Constr(0, [B(transaction_id), I(output_index)])])`.
+pub type FeeTag {
+  engine: PolicyId,
+  payer: OutputReference,
 }
 
 /// What the operator posts for one shard.
@@ -115,8 +145,9 @@ pub type ClaimItem {
 pub type SpendAction {
   /// Campaign: allocate budget to a new epoch of shards (operator).
   PostEpoch { cont_ix: Int, shards: List<ShardSpec> }
-  /// Campaign: add budget (funder). Pays the fee on the added amount.
-  TopUp { cont_ix: Int, amount: Int, fee_ix: Int }
+  /// Campaign: add `amount` to the reward budget, `bounty_amount` lovelace to
+  /// the bounty budget, or both (funder). Pays the fee on `amount` only.
+  TopUp { cont_ix: Int, amount: Int, fee_ix: Int, bounty_amount: Int }
   /// Campaign: burn the NFT and return the unallocated budget to the funder's
   /// address (funder).
   Close { out_ix: Int }

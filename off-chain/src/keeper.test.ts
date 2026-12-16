@@ -6,17 +6,22 @@ import type { BuiltTx } from "@meshsdk/core";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { countClaimed, emptyBitmap, isClaimed, setClaimed } from "./engine/bits.js";
+import { type ClaimEarnings, shardBounty } from "./engine/bounty.js";
 import type { ShardClaims, ShardUtxo } from "./engine/builders.js";
 import { buildEpoch, claimItem, type Epoch, epochToJson } from "./engine/rewards.js";
 import {
   type Claimed,
+  describeEarnings,
   describeRound,
   epochFiles,
   epochWork,
   type KeeperEngine,
   keeperRound,
+  type LostRace,
   MIN_PAUSE,
   pauseAfter,
+  roundEarnings,
+  roundFailed,
   type RoundReport,
 } from "./keeper.js";
 
@@ -366,6 +371,272 @@ describe("keeperRound", () => {
     };
     expect(await keeperRound([], { ...chain, batch: 16 })).toEqual({ claims: [], files: [] });
     await expect(keeperRound([], { ...chain, batch: 0 })).rejects.toThrow(/at least one leaf/);
+  });
+});
+
+describe("keeperRound with bounties", () => {
+  const ADA = 1_000_000n;
+  const FEE = 2n * ADA;
+  /** A shard that pays `bounty` per batch of `batch` leaves. */
+  const paying = (epoch: Epoch, shard: number, batch: number, bounty = 10n * ADA, minLeaf = 1n) =>
+    onChain(epoch, shard, {
+      bounty,
+      bountyBatch: batch,
+      minLeaf,
+      bountyLeft: shardBounty(bounty, batch, epoch.shards[shard]!.leaves.length),
+    });
+  /** A chain whose claims cost a fee of 2 ada and 1 ada a leaf, and earn the shard's bounty for a batch. */
+  function payingChain(shards: ShardUtxo[]) {
+    const chain = chainOf(shards);
+    const built: number[] = [];
+    const engine: KeeperEngine = {
+      ...chain.engine,
+      claim: async (claims) => {
+        built.push(claims[0]!.items.length);
+        return { claims, txHash: `${built.length}`.padStart(64, "e") } as unknown as BuiltTx;
+      },
+      earnings: (_, claims): ClaimEarnings => {
+        const { shard, items } = claims[0]!;
+        const d = shard.datum;
+        const finishes = countClaimed(d.claimed, d.leaves) + items.length === d.leaves;
+        const counted = items.filter((i) => i.amount >= (d.minLeaf ?? 1n)).length;
+        const bounty = counted >= (finishes ? 1 : d.bountyBatch) ? (d.bounty ?? 0n) : 0n;
+        const vestingAda = BigInt(items.length) * ADA;
+        return { bounty, fee: FEE, vestingAda, net: bounty - FEE - vestingAda };
+      },
+    };
+    return { ...chain, engine, built };
+  }
+  /** Random numbers given in advance; the last one repeats. */
+  const dealt = (...numbers: number[]) => () => (numbers.length > 1 ? numbers.shift()! : numbers[0]!);
+  const file = (epoch: Epoch) => [{ path: "epoch-0.json", epoch }];
+
+  it("claims the bounty's batch, never more, and reports what each transaction and the round earned", async () => {
+    const epoch = epochOf(7);
+    const chain = payingChain([paying(epoch, 0, 3)]);
+    // A larger batch earns no second bounty, so the keeper keeps to three.
+    const report = await keeperRound(file(epoch), { ...chain, batch: 5, random: () => 0 });
+    expect(chain.state.submitted).toEqual([[0, 1, 2], [3, 4, 5], [6]]);
+    expect(report.claims.map((c) => c.earnings!.net)).toEqual([5n * ADA, 5n * ADA, 7n * ADA]);
+    expect(roundEarnings(report)).toEqual({ bounty: 30n * ADA, fee: 6n * ADA, vestingAda: 7n * ADA, net: 17n * ADA });
+    expect(describeEarnings(report.claims[0]!.earnings!)).toBe("net 5 ada (bounty 10, fee 2, vesting outputs 3)");
+    expect(roundFailed(report)).toBe(false);
+    expect(chain.unpaid()).toBe(0);
+  });
+
+  it("tries shards in a random order, those with a full batch first", async () => {
+    // Shards of 4, 4, 4 and 1 leaves.
+    const epoch = epochOf(13, { maxLeaves: 4 });
+    const order = async (random: () => number) => {
+      const chain = payingChain(epoch.shards.map((_, i) => paying(epoch, i, 4)));
+      const report = await keeperRound(file(epoch), { ...chain, random });
+      return report.claims.map((c) => c.shard);
+    };
+    expect(await order(() => 0)).toEqual([0, 1, 2, 3]);
+    expect(await order(() => 0.999)).toEqual([2, 1, 0, 3]);
+    expect(await order(dealt(0.5, 0, 0))).toEqual([1, 0, 2, 3]);
+    // A random source that returns 1 does not break the choice.
+    expect(await order(() => 1)).toEqual([2, 1, 0, 3]);
+  });
+
+  it("pays leaves below the minimum beside a full batch, and keeps one that counts for the finish", async () => {
+    // Leaves of 1 to 9 ada; those below 4 ada do not count. Batches of 2.
+    const epoch = epochOf(9);
+    const chain = payingChain([paying(epoch, 0, 2, 20n * ADA, 4n * ADA)]);
+    const report = await keeperRound(file(epoch), { ...chain, batch: 3, random: () => 0 });
+    // Each full batch takes a small leaf along, and every claim earns its bounty.
+    expect(chain.state.submitted).toEqual([[0, 3, 4], [1, 5, 6], [2, 7, 8]]);
+    expect(report.claims.every((c) => c.earnings!.bounty === 20n * ADA)).toBe(true);
+
+    // One leaf that counts and eight that do not: it waits for the claim that finishes the shard.
+    const dusty = payingChain([paying(epoch, 0, 2, 20n * ADA, 9n * ADA)]);
+    const rounds = await keeperRound(file(epoch), { ...dusty, batch: 4, random: () => 0, minNet: "any" });
+    expect(dusty.state.submitted).toEqual([[0, 1, 2, 3], [4, 5, 6, 7], [8]]);
+    expect(rounds.claims.map((c) => c.earnings!.bounty)).toEqual([0n, 0n, 20n * ADA]);
+    expect(dusty.unpaid()).toBe(0);
+  });
+
+  it("leaves small leaves out when they do not fit, or cost more than the bounty leaves", async () => {
+    const epoch = epochOf(9);
+    const start = () => payingChain([paying(epoch, 0, 2, 20n * ADA, 4n * ADA)]);
+    // No transaction holds more than three leaves here.
+    const tight = start();
+    const engine: KeeperEngine = {
+      ...tight.engine,
+      claim: async (claims) => {
+        if (claims[0]!.items.length > 3) throw Object.assign(new Error("too large"), { code: "TX_TOO_LARGE" });
+        return tight.engine.claim(claims);
+      },
+    };
+    await keeperRound(file(epoch), { ...tight, engine, random: () => 0 });
+    expect(tight.state.submitted).toEqual([[0, 3, 4], [1, 5, 6], [2, 7, 8]]);
+    // A batch of two nets 20 - 2 - 2 = 16 ada, and less with a small leaf beside it.
+    const strict = start();
+    const report = await keeperRound(file(epoch), { ...strict, random: () => 0, minNet: 16n * ADA });
+    expect(strict.state.submitted).toEqual([[3, 4], [5, 6], [7, 8]]);
+    expect(report.files[0]!.skipped).toEqual([{ shard: 0, leaves: 3, net: -5n * ADA, minNet: 16n * ADA }]);
+    // A batch that is too large with no small leaf in it is an error, as ever.
+    const full = payingChain([paying(epoch, 0, 4)]);
+    const refused = await keeperRound(file(epoch), {
+      ...full,
+      engine: { ...full.engine, claim: async () => Promise.reject(Object.assign(new Error("too large"), { code: "TX_TOO_LARGE" })) },
+    });
+    expect(refused.files[0]!.errors).toEqual(["shard 0: too large"]);
+  });
+
+  it("skips a claim that nets less than the minimum, reports it, and pays the rest", async () => {
+    const epoch = epochOf(7, { maxLeaves: 4 }); // shards of 4 and 3 leaves, batches of 4
+    const run = async (minNet?: bigint | "any") => {
+      const chain = payingChain([paying(epoch, 0, 4), paying(epoch, 1, 4)]);
+      const report = await keeperRound(file(epoch), { ...chain, random: () => 0, ...(minNet !== undefined && { minNet }) });
+      return { chain, report };
+    };
+    // Four leaves net 10 - 2 - 4 = 4 ada, the last three 5 ada.
+    const { report, chain } = await run(5n * ADA);
+    expect(report.claims.map((c) => c.shard)).toEqual([1]);
+    expect(report.files[0]!.skipped).toEqual([{ shard: 0, leaves: 4, net: 4n * ADA, minNet: 5n * ADA }]);
+    expect(report.files[0]!.open).toEqual([{ shard: 0, leaves: 4 }]);
+    expect(describeRound(report)).toEqual([
+      "epoch-0.json: shard 0: 4 leaf(s) left: a claim of 4 would net 4 ada, below the minimum of 5",
+    ]);
+    // Skipped once, not built again and again; and not a failure.
+    expect(chain.built).toEqual([4, 3]);
+    expect(roundFailed(report)).toBe(false);
+    expect((await run(4n * ADA)).report.claims).toHaveLength(2);
+  });
+
+  it("by default loses no money on a bounty campaign, and pays a campaign without one regardless", async () => {
+    const dear = epochOf(4);
+    const free = epochOf(4, { campaign: OTHER });
+    // A bounty of 5 ada for four leaves that cost 6, and no bounty at all.
+    const run = async (minNet?: bigint | "any") => {
+      const chain = payingChain([paying(dear, 0, 4, 5n * ADA), onChain(free, 0)]);
+      const files = [{ path: "dear.json", epoch: dear }, { path: "free.json", epoch: free }];
+      return keeperRound(files, { ...chain, random: () => 0, ...(minNet !== undefined && { minNet }) });
+    };
+    const normal = await run();
+    expect(normal.claims.map((c) => [c.path, c.earnings!.net])).toEqual([["free.json", -6n * ADA]]);
+    expect(normal.files[0]!.skipped).toEqual([{ shard: 0, leaves: 4, net: -1n * ADA, minNet: 0n }]);
+    // "any" pays both, the one with a bounty first; a minimum applies to both.
+    expect((await run("any")).claims.map((c) => c.path)).toEqual(["dear.json", "free.json"]);
+    expect((await run(-1n * ADA)).claims.map((c) => c.path)).toEqual(["dear.json"]);
+  });
+
+  it("rereads a shard another operator spent first, and carries on with it", async () => {
+    const epoch = epochOf(6);
+    const chain = payingChain([paying(epoch, 0, 2)]);
+    const races: LostRace[] = [];
+    let raced = false;
+    const report = await keeperRound(file(epoch), {
+      ...chain,
+      random: () => 0,
+      submit: async (built) => {
+        if (!raced) {
+          raced = true;
+          chain.rival(epoch, 0, [0, 1]);
+        }
+        return chain.submit(built);
+      },
+      onLost: (l) => races.push(l),
+    });
+    // The rival took the first batch; the other two are ours.
+    expect(chain.state.submitted).toEqual([[2, 3], [4, 5]]);
+    expect(report.lost).toEqual([{ path: "epoch-0.json", campaign: CAMPAIGN, epoch: 0, shard: 0, leaves: 2 }]);
+    expect(races).toEqual(report.lost);
+    expect(report.files).toEqual([settled("epoch-0.json")]);
+    expect(describeRound(report)).toEqual([]);
+    expect(roundFailed(report)).toBe(false);
+  });
+
+  it("waits for the chain to show a shard the node already calls spent", async () => {
+    const epoch = epochOf(4, { maxLeaves: 2 });
+    // What a node says when an input is gone, and when every input is.
+    const spent = [
+      new Error("submit failed", { cause: { BadInputsUTxO: [`${"00".repeat(32)}#0`] } }),
+      new Error("submit failed", { cause: { error: ["All inputs are spent. Transaction has probably already been included"] } }),
+    ];
+    const lagging = (says = 0) => {
+      const chain = payingChain([paying(epoch, 0, 2), paying(epoch, 1, 2)]);
+      let first = true;
+      const submit = async (built: BuiltTx) => {
+        const { shard } = (built as unknown as { claims: ShardClaims[] }).claims[0]!;
+        if (shard.datum.shard === 0 && first) {
+          first = false;
+          throw spent[says];
+        }
+        return chain.submit(built);
+      };
+      return { ...chain, submit };
+    };
+    // The other shard is paid meanwhile; then the indexer catches up, and the rival's claim shows.
+    const chain = lagging();
+    let pauses = 0;
+    const pause = async () => {
+      expect(chain.state.submitted).toHaveLength(1);
+      if (++pauses === 3) chain.rival(epoch, 0, [0]);
+    };
+    const report = await keeperRound(file(epoch), { ...chain, random: () => 0, pause });
+    expect(pauses).toBe(3);
+    expect(report.claims.map((c) => [c.shard, c.leaves])).toEqual([[1, 2], [0, 1]]);
+    expect(report.files[0]).toMatchObject({ open: [], errors: [] });
+
+    // Without a pause, or when the chain never catches up, the shard is left for the next round.
+    for (const [says, options] of [{}, { pause: async () => {} }].entries()) {
+      const left = await keeperRound(file(epoch), { ...lagging(says), random: () => 0, ...options });
+      expect(left.lost).toHaveLength(1);
+      expect(left.files[0]).toMatchObject({ open: [{ shard: 0, leaves: 2 }], errors: [] });
+      expect(roundFailed(left)).toBe(false);
+    }
+  });
+
+  it("counts a claim that landed although its submission failed", async () => {
+    const epoch = epochOf(2);
+    const chain = payingChain([paying(epoch, 0, 2)]);
+    const report = await keeperRound(file(epoch), {
+      ...chain,
+      submit: async (built) => {
+        await chain.submit(built);
+        const at = chain.state.shards[0]!;
+        chain.state.shards[0] = { ...at, utxo: { ...at.utxo, txHash: built.txHash } };
+        throw new Error("the connection dropped");
+      },
+    });
+    expect(report.claims).toMatchObject([{ shard: 0, leaves: 2, earnings: { net: 6n * ADA } }]);
+    expect(report.lost).toBeUndefined();
+    expect(report.files[0]!.errors).toEqual([]);
+  });
+
+  it("calls a refusal that is no race an error, and ends when every race is lost", async () => {
+    const epoch = epochOf(3);
+    const refused = payingChain([paying(epoch, 0, 3)]);
+    refused.state.refuse = () => true;
+    const report = await keeperRound(file(epoch), { ...refused, random: () => 0 });
+    expect(report.lost).toBeUndefined();
+    expect(report.files[0]!.errors).toEqual(["shard 0: the node refused it"]);
+    expect(roundFailed(report)).toBe(true);
+
+    // A shard that is a new output at every read, so that each claim is too late.
+    const chain = payingChain([paying(epoch, 0, 3)]);
+    let moves = 0;
+    const always = await keeperRound(file(epoch), {
+      ...chain,
+      random: () => 0,
+      submit: async () => {
+        const at = chain.state.shards[0]!;
+        chain.state.shards[0] = { ...at, utxo: { ...at.utxo, txHash: `${++moves}`.padStart(64, "a") } };
+        throw new Error("input already spent");
+      },
+    });
+    expect(always.lost).toHaveLength(3);
+    expect(always.claims).toEqual([]);
+  });
+
+  it("cannot hold claims to a minimum when the engine does not say what they earn", async () => {
+    const epoch = epochOf(2);
+    const chain = chainOf([onChain(epoch, 0)]);
+    const report = await keeperRound(file(epoch), { ...chain, minNet: 0n });
+    expect(report.claims).toEqual([]);
+    expect(report.files[0]!.errors.join()).toMatch(/does not say what a claim earns/);
   });
 });
 
