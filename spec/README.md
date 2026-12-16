@@ -27,5 +27,7 @@ against: if the code and the spec disagree, one of them is wrong.
 - [`operator-bounty.md`](operator-bounty.md): the bounty that pays whoever
   submits claims. Its rule, what it costs, how to size it and the minimum
   reward, and what splitting a position can gain.
-- [`fluid-adapter.md`](fluid-adapter.md): how deposits in FluidTokens' lending
-  pools could count as holdings.
+- [`campaign-impact.md`](campaign-impact.md): how deposits moved around a
+  campaign, what the extra ones cost, how much stayed, and what that can show.
+- [`fluid-adapter.md`](fluid-adapter.md): how Whirlpool's fAssets count as
+  holdings, including those locked in loans.

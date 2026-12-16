@@ -145,6 +145,15 @@ verify-epoch epoch *args: _install
 report *args: _install
     npx tsx src/cli.ts report {{args}}
 
+# How deposits moved before, during and after a campaign, what the extra ones
+# cost and how much stayed, from snapshots files (../spec/campaign-impact.md).
+# Options: --start WHEN --end WHEN (required) --launch (nothing could be
+# deposited before) --epoch FILE (repeatable: what the rewards cost)
+# --reward-ada --bounties LOVELACE --compare FILE (a similar asset without a
+# campaign) --after DAYS (repeatable, default 7, 30 and 90).
+campaign-impact *args: _install
+    npx tsx src/cli.ts campaign-impact {{args}}
+
 # Read every holder of an asset now and append the snapshot to a snapshots
 # file for allocate. <what> is the asset (POLICY.NAME, both hex), or a
 # campaign's terms file (*.json), which gives the asset and the exclusions.

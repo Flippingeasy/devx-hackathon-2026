@@ -97,6 +97,7 @@ import {
   waitForTx,
   waitUntil,
 } from "./node.js";
+import { formatImpact, measureImpact, mergeSnapshots, rewardsOf } from "./impact.js";
 import { describeTerms, formatCampaignSummary, summarizeCampaign } from "./report.js";
 import { chainTime, launchSettings } from "./settings.js";
 
@@ -143,6 +144,10 @@ Engine:
   close <campaign>                         everything the campaign holds goes back to its funder
   verify-epoch <epoch-file> [--snapshots FILE [--terms FILE]] [--veto] [--as owner|guardian]
   report [campaign]
+  campaign-impact <snapshots.json>... --start WHEN --end WHEN [--launch] [--epoch FILE]...
+                [--reward-ada] [--bounties LOVELACE] [--compare FILE]... [--after DAYS]...
+                                           how deposits moved before, during and after a campaign,
+                                           what the extra ones cost and how much stayed
   withdraw [--all]                         your vesting rewards: list them, withdraw what has
                                            vested from the first (--all: from every one)
 
@@ -1160,6 +1165,45 @@ async function report(args: string[]): Promise<void> {
   }
 }
 
+/** How deposits moved around a campaign, from snapshots files alone: no chain is read. */
+function campaignImpact(args: string[]): void {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      start: { type: "string" },
+      end: { type: "string" },
+      launch: { type: "boolean", default: false },
+      epoch: { type: "string", multiple: true, default: [] },
+      "reward-ada": { type: "boolean", default: false },
+      bounties: { type: "string" },
+      compare: { type: "string", multiple: true, default: [] },
+      after: { type: "string", multiple: true, default: ["7", "30", "90"] },
+    },
+  });
+  if (positionals.length === 0 || values.start === undefined || values.end === undefined) {
+    throw new Error("usage: campaign-impact <snapshots.json>... --start WHEN --end WHEN (see help)");
+  }
+  const read = (paths: string[]) => mergeSnapshots(paths.map((p) => snapshotsFromJson(readFileSync(p, "utf-8"))));
+  const start = parseWhen(values.start, Date.now());
+  const end = parseWhen(values.end, Date.now());
+  const impact = measureImpact({
+    series: read(positionals),
+    start,
+    end,
+    launch: values.launch,
+    ...(values.compare.length > 0 && { compare: read(values.compare) }),
+    retention: values.after.map((d) => parseIndex(d, "--after")),
+  });
+  const epochs = values.epoch.map((p) => epochFromJson(readFileSync(p, "utf-8")));
+  const cost = {
+    ...(epochs.length > 0 && { rewards: rewardsOf(epochs, start, end) }),
+    rewardIsAda: values["reward-ada"],
+    ...(values.bounties !== undefined && { bounties: parseAmount(values.bounties, "--bounties") }),
+  };
+  for (const line of formatImpact(impact, cost, values.compare.length > 0)) console.log(line);
+}
+
 /**
  * Read every holder of an asset now and append the snapshot to a snapshots
  * file. Needs a provider, not a wallet.
@@ -1382,6 +1426,8 @@ async function main(): Promise<void> {
       return verifyEpochCommand(args);
     case "report":
       return report(args);
+    case "campaign-impact":
+      return campaignImpact(args);
     case "snapshot":
       return snapshotCommand(args);
     case "demo-token":

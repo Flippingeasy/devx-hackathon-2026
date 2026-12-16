@@ -32,8 +32,10 @@ their roots, and anyone with balance snapshots can recompute an epoch under the
 campaign's terms.
 And the web app and the `report` command reconcile what each campaign funded,
 allocated and paid against the balances that earned it. Attribution here means
-tracing every reward to its campaign and epoch; showing which deposits a
-campaign brought in is the next step.
+tracing every reward to its campaign and epoch. The `campaign-impact` command
+compares deposits before, during and after a campaign, with what the extra ones
+cost and how much stayed ([spec](spec/campaign-impact.md)); it shows what changed,
+not that the campaign caused it.
 
 ## How it works
 
