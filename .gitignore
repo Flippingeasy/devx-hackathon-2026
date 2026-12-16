@@ -30,3 +30,9 @@ off-chain/.env
 # OS
 .DS_Store
 Thumbs.db
+
+# An operator's own wallet, settings and deployment (operator/README.md)
+operator/.env
+operator/mnemonic.txt
+operator/data/*
+!operator/data/.gitkeep

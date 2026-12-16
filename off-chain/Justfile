@@ -109,7 +109,8 @@ claim epoch *args: _install
 # bounty's batch) --min-net LOVELACE|any (skip and report a claim that would
 # net less; default: lose no money where there is a bounty, and pay everyone
 # where there is none) --once (a single round) --dry-run (a single round that
-# claims nothing and says where each file stands). Several operators may run
+# claims nothing and says where each file stands) --from URL (repeatable: epoch
+# files on the web, or their index.json) --heartbeat FILE. Several operators may run
 # one over the same files: shards that pay a bounty are tried in a random
 # order, and losing one to somebody else is no error.
 keeper *args: _install

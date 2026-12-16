@@ -1,0 +1,59 @@
+# An example, to adapt. It is a Deployment of its own rather than a container
+# added to a node's pod, so installing or updating it never restarts the node.
+#
+# First create, in the same namespace:
+#   kubectl create secret generic sluice-keeper-wallet --from-file=mnemonic=operator/mnemonic.txt
+#   kubectl create configmap sluice-keeper-data --from-file=operator/data/settings.json --from-file=operator/data/engine.json
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sluice-keeper
+  labels: { app.kubernetes.io/name: sluice-keeper }
+spec:
+  # One per wallet: two would spend the same coins.
+  replicas: 1
+  strategy: { type: Recreate }
+  selector:
+    matchLabels: { app.kubernetes.io/name: sluice-keeper }
+  template:
+    metadata:
+      labels: { app.kubernetes.io/name: sluice-keeper }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: keeper
+          image: REGISTRY/sluice-keeper:TAG
+          env:
+            - { name: CARDANO_NETWORK, value: preprod }
+            - { name: EPOCH_SOURCES, value: "https://example.com/epochs/index.json" }
+            - { name: MIN_NET, value: "5000000" }
+            - { name: MNEMONIC_FILE, value: /run/secrets/wallet/mnemonic }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          livenessProbe:
+            exec: { command: [sh, /app/healthy.sh] }
+            initialDelaySeconds: 600
+            periodSeconds: 60
+            failureThreshold: 5
+          resources:
+            requests: { cpu: 50m, memory: 256Mi }
+            limits: { memory: 1Gi }
+          volumeMounts:
+            - { name: data, mountPath: /data, readOnly: true }
+            - { name: wallet, mountPath: /run/secrets/wallet, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: data
+          configMap: { name: sluice-keeper-data }
+        - name: wallet
+          secret: { secretName: sluice-keeper-wallet, defaultMode: 0440 }
+        - name: tmp
+          emptyDir: { medium: Memory, sizeLimit: 16Mi }

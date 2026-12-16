@@ -99,6 +99,7 @@ import {
 } from "./node.js";
 import { formatImpact, measureImpact, mergeSnapshots, rewardsOf } from "./impact.js";
 import { describeTerms, formatCampaignSummary, summarizeCampaign } from "./report.js";
+import { EpochSources, withoutCopies, writeEpochIndex } from "./sources.js";
 import { chainTime, launchSettings } from "./settings.js";
 
 // Runnable entry point for `just dev` / `npm start` and every engine command.
@@ -121,7 +122,7 @@ Settings (the protocol's parameters):
 Engine:
   deploy-ref [--address ADDR]              publish the engine script as a reference script
   campaign-create --budget N [--reward lovelace|POLICY.NAME] [--window DUR]
-                [--vest DUR] [--grace DUR] [--deadline WHEN] [--operator CRED] [--owner ADDR]
+                [--vest DUR] [--grace DUR] [--deadline WHEN] [--operator CRED] [--owner ADDR] [--ttl DUR]
                 (--terms FILE | --asset POLICY.NAME [--name TEXT] [--exclude CRED]...
                                            [--epoch DUR] [--snapshots DUR] [--min-reward N])
                 [--bounty LOVELACE|auto --bounty-budget LOVELACE [--bounty-batch N] [--allow-low-bounty]]
@@ -131,6 +132,7 @@ Engine:
   epoch-post <campaign> <allocations.json> [--ttl DUR] [--max-leaves N]
   claim <epoch-file> [--for ADDR|CRED] [--batch N]
   keeper [epoch-file|folder]... [--every DUR] [--batch N] [--min-net LOVELACE|any] [--once] [--dry-run]
+                [--from URL]... [--heartbeat FILE]
                                            claim for every beneficiary, in rounds over the epoch
                                            files (default: all in epochs/), pausing DUR between
                                            rounds (default 5m), or less when a window closes
@@ -138,6 +140,9 @@ Engine:
                                            round that claims nothing and says where each file stands.
                                            --min-net: skip and report a claim that would net less
                                            (bounty, less fee and ada put into vesting outputs)
+                                           --from: also read epoch files published on the web: one
+                                           file, or an index.json as epoch-post writes it.
+                                           --heartbeat: a file to touch after every round.
   veto <campaign> <epoch> [--shard I] [--as owner|guardian]
                                            every pending shard of the epoch, in one transaction
   reclaim <campaign> [--epoch N]           every expired shard, up to 16 per transaction
@@ -160,6 +165,7 @@ Engine:
   --min-reward N makes them terms of version 2: a holder whose share of an epoch is
   below N (the reward's smallest unit) gets nothing, and the rest share the budget.
   The campaign records the same N on chain, where smaller leaves earn no bounty.
+  --ttl is how long the transaction stays valid (default 10m; a devnet needs 30s).
   --deadline must leave more than two windows: one to challenge an epoch, one to claim it.
   verify-epoch also checks the campaign's minimum, the shards an epoch was cut into, and
   that epochs are not posted faster than the terms' --epoch.
@@ -525,6 +531,7 @@ async function campaignCreate(args: string[]): Promise<void> {
       "bounty-batch": { type: "string" },
       "bounty-budget": { type: "string" },
       "allow-low-bounty": { type: "boolean", default: false },
+      ttl: { type: "string" },
     },
   });
 
@@ -602,6 +609,7 @@ async function campaignCreate(args: string[]): Promise<void> {
     budget,
     ...schedule,
     now,
+    ...(values.ttl !== undefined && { ttlMs: parseDuration(values.ttl) }),
     minReward,
     ...(values.bounty !== undefined && {
       bounty: {
@@ -746,6 +754,7 @@ async function epochPost(args: string[]): Promise<void> {
   console.log(`  tx: ${txHash}`);
   console.log(`  claims open at ${iso(claimableAt)}; until then it can be vetoed.`);
   console.log(`  epoch file: ${path} (publish it)`);
+  console.log(`  ${writeEpochIndex(EPOCHS_DIR)} lists it: publish the ${EPOCHS_DIR} folder for keepers to read (--from)`);
 }
 
 async function claimCommand(args: string[]): Promise<void> {
@@ -796,12 +805,15 @@ async function keeperCommand(args: string[]): Promise<void> {
       every: { type: "string", default: "5m" },
       batch: { type: "string" },
       "min-net": { type: "string" },
+      from: { type: "string", multiple: true, default: [] },
+      heartbeat: { type: "string" },
       once: { type: "boolean", default: false },
       "dry-run": { type: "boolean", default: false },
     },
   });
   const given = positionals.length > 0;
   const paths = given ? positionals : [EPOCHS_DIR];
+  const sources = new EpochSources(values.from);
   const every = parseDuration(values.every);
   // A timer cannot wait much longer than 24 days, and a keeper should not.
   if (every < 1000 || every > 86_400_000) throw new Error("--every must be between 1s and 1d");
@@ -810,6 +822,8 @@ async function keeperCommand(args: string[]): Promise<void> {
   const minNet = values["min-net"] === undefined ? undefined : parseMinNet(values["min-net"]);
   const dryRun = values["dry-run"];
   const once = values.once || dryRun;
+  // Stopping loses nothing: a claim already sent lands or not by itself.
+  for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => process.exit(0));
   const { engine, provider, address } = await connect();
 
   const say = (text: string) => console.log(`${iso(Date.now())}  ${text}`);
@@ -828,13 +842,17 @@ async function keeperCommand(args: string[]): Promise<void> {
           : "Where a campaign pays a bounty, a claim that would lose money is skipped; the others are paid regardless.",
     );
   }
+  if (values.from.length > 0) say(`Epoch files are also read from ${values.from.join(", ")}.`);
   let last: string | undefined;
   for (;;) {
     let pause = every;
     let failed = false;
     try {
       // Before the first epoch is posted there is no epochs/ folder yet.
-      const { files, problems } = epochFiles(given || existsSync(EPOCHS_DIR) ? paths : []);
+      const local = epochFiles(given || existsSync(EPOCHS_DIR) ? paths : []);
+      const remote = await sources.read();
+      const files = withoutCopies([...local.files, ...remote.files]);
+      const problems = [...local.problems, ...remote.problems];
       const report = await keeperRound(files, {
         engine,
         submit: async (built, claims) => {
@@ -883,6 +901,8 @@ async function keeperCommand(args: string[]): Promise<void> {
       last = undefined;
       say(`Round failed: ${err instanceof Error ? err.message : String(err)}`);
     }
+    // Written after every round, good or bad: its age says whether the keeper is stuck.
+    if (values.heartbeat !== undefined) writeFileSync(values.heartbeat, `${iso(Date.now())}\n`);
     if (once) {
       if (failed) process.exitCode = 1;
       return;

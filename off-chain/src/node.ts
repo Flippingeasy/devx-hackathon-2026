@@ -69,7 +69,7 @@ const PROVIDERS = ["blockfrost", "demeter", "koios"] as const;
  * details, and the gitignored `.env.local` for secrets) without overriding
  * anything already set in `process.env`.
  *
- * Requires MNEMONIC unless `wallet` is false (for commands that only read the
+ * Requires MNEMONIC (or MNEMONIC_FILE) unless `wallet` is false (for commands that only read the
  * chain). CARDANO_NETWORK is optional (preview | preprod | mainnet; default
  * preview). A chosen provider needs its key, except Koios.
  */
@@ -107,7 +107,13 @@ export function loadEnv(
   }
 
   // A signing wallet is needed in every mode, except to only read.
-  const mnemonic = env("MNEMONIC");
+  // MNEMONIC_FILE names a file holding it, as container secrets are given.
+  const secret = env("MNEMONIC_FILE");
+  let mnemonic = env("MNEMONIC");
+  if (secret && options.wallet !== false) {
+    if (mnemonic) throw new Error("Set MNEMONIC or MNEMONIC_FILE, not both");
+    mnemonic = readFileSync(secret, "utf-8").trim();
+  }
   if (!mnemonic && options.wallet !== false) missing.push("MNEMONIC");
   if (missing.length > 0) return { ok: false, missing };
 

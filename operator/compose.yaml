@@ -1,0 +1,25 @@
+# docker compose -f operator/compose.yaml up -d     (setup: README.md)
+name: sluice-keeper
+services:
+  keeper:
+    build:
+      context: ..
+      dockerfile: operator/Dockerfile
+    image: sluice-keeper
+    env_file: .env
+    environment:
+      MNEMONIC_FILE: /run/secrets/mnemonic
+    secrets: [mnemonic]
+    volumes:
+      - ./data:/data:ro
+    tmpfs: [/tmp]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
+    restart: unless-stopped
+    logging:
+      options: { max-size: 10m, max-file: "3" }
+secrets:
+  mnemonic:
+    file: ./mnemonic.txt

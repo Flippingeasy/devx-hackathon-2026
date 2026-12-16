@@ -35,7 +35,8 @@ allocated and paid against the balances that earned it. Attribution here means
 tracing every reward to its campaign and epoch. The `campaign-impact` command
 compares deposits before, during and after a campaign, with what the extra ones
 cost and how much stayed ([spec](spec/campaign-impact.md)); it shows what changed,
-not that the campaign caused it.
+not that the campaign caused it. [`operator/`](operator/README.md) packages the
+keeper as a container, for anyone who wants to run one.
 
 ## How it works
 

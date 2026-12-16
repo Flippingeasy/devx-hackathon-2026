@@ -1,0 +1,11 @@
+# Only what the image is built from: never an environment file or a wallet.
+*
+!LICENSE
+!blueprint/plutus.json
+!off-chain/package.json
+!off-chain/package-lock.json
+!off-chain/tsconfig.json
+!off-chain/scripts
+!off-chain/src
+!operator/keeper.sh
+!operator/healthy.sh
